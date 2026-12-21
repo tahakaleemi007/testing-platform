@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Browse & Search Tests · GDG Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="/page.html" style="text-decoration: none">
+          <div class="brand-mark">Q</div>
+          <span>GDG Quiz Studio</span>
+        </a>
+        <nav class="topbar-nav">
+          <a class="btn btn-secondary btn-sm" href="/documentation/attempt.html">How to Attempt</a>
+          <a class="btn btn-secondary btn-sm" href="/page.html">Home</a>
+        </nav>
+      </header>
+
+      <section class="card" style="margin-bottom: 24px">
+        <h1 class="page-title">Find a Quiz</h1>
+        <p class="page-subtitle">Search by exact quiz name or pick from the live quizzes available below.</p>
+
+        <form id="search-form" style="display: flex; gap: 10px; flex-wrap: wrap">
+          <input
+            id="search-input"
+            class="input"
+            type="text"
+            placeholder="e.g. SQL Fundamentals Quiz"
+            style="flex: 1; min-width: 220px"
+            required
+          />
+          <button class="btn btn-primary" type="submit">Search</button>
+        </form>
+
+        <div id="exam-result" style="margin-top: 20px"></div>
+      </section>
+
+      <section class="card">
+        <h2 style="margin: 0 0 6px; font-size: 1.25rem">Available Live Quizzes</h2>
+        <p style="margin: 0 0 18px; color: var(--text-subtle); font-size: 0.9rem">
+          Click any quiz to start immediately
+        </p>
+        <div id="live-list" class="grid-cards">
+          <p style="color: var(--text-subtle); margin: 0">Loading...</p>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderExamCard(data) {
+        const timing = data.perQuestionDuration
+          ? `${data.perQuestionDuration}s per question`
+          : data.overallDuration
+          ? `${data.overallDuration} minutes total`
+          : "Untimed";
+
+        const wrapper = document.createElement("div");
+        wrapper.className = "card-subtle";
+        wrapper.style.display = "flex";
+        wrapper.style.flexDirection = "column";
+        wrapper.style.justifyContent = "space-between";
+        wrapper.style.gap = "12px";
+
+        wrapper.innerHTML = `
+          <div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+              <span class="badge ${data.isLive ? "badge-green" : "badge-red"}">${data.isLive ? "Live" : "Not Live"}</span>
+              <span class="badge badge-blue">${timing}</span>
+              <span class="badge badge-amber">Max Cheats: ${data.cheatCount ?? 0}</span>
+            </div>
+            <h3 style="margin:0 0 6px; font-size:1.15rem;">${escapeHtml(data.name)}</h3>
+            <p style="margin:0 0 8px; color:var(--text-muted); font-size:0.9rem;">${escapeHtml(
+              data.description || "No description provided."
+            )}</p>
+            <div style="font-size:0.84rem; color:var(--text-subtle);">
+              Keyboard: <strong>${data.AllowingKeyboard ? "Allowed" : "Restricted"}</strong>
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-block">Attempt Test</button>
+        `;
+
+        wrapper.querySelector("button").addEventListener("click", () => {
+          localStorage.setItem("name", data.name);
+          window.location.href = `/index.html?id=${encodeURIComponent(data._id)}`;
+        });
+        return wrapper;
+      }
+
+      document.getElementById("search-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const testName = document.getElementById("search-input").value.trim();
+        const resultDiv = document.getElementById("exam-result");
+        resultDiv.innerHTML = "";
+        if (!testName) return;
+
+        try {
+          const res = await fetch(`/api/examByName/${encodeURIComponent(testName)}`);
+          const data = await res.json();
+          if (!res.ok || data.error) {
+            resultDiv.innerHTML = `<div class="alert alert-error show">Test not found. Check the spelling or choose from the live quizzes below.</div>`;
+            return;
+          }
+          if (data.isLive === false) {
+            resultDiv.innerHTML = `<div class="alert alert-error show">This test exists, but it is currently paused (not live).</div>`;
+            return;
+          }
+          resultDiv.appendChild(renderExamCard(data));
+        } catch {
+          resultDiv.innerHTML = `<div class="alert alert-error show">Error searching for test.</div>`;
+        }
+      });
+
+      async function loadLiveTests() {
+        const listDiv = document.getElementById("live-list");
+        try {
+          const res = await fetch("/api/tests/live");
+          if (!res.ok) throw new Error();
+          const tests = await res.json();
+          if (!Array.isArray(tests) || tests.length === 0) {
+            listDiv.innerHTML = `<p style="color:var(--text-subtle); margin:0;">No live quizzes available right now.</p>`;
+            return;
+          }
+          listDiv.innerHTML = "";
+          tests.forEach((t) => listDiv.appendChild(renderExamCard({ ...t, isLive: true })));
+        } catch {
+          listDiv.innerHTML = `<p style="color:var(--danger); margin:0;">Unable to load live quizzes.</p>`;
+        }
+      }
+
+      document.addEventListener("DOMContentLoaded", loadLiveTests);
+    </script>
+  </body>
+</html>

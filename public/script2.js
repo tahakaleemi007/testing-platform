@@ -1,0 +1,98 @@
+const token = localStorage.getItem("token");
+const username = localStorage.getItem("username") || "admin";
+
+function showAlert(message, type = "error") {
+  const alertBox = document.getElementById("create-alert");
+  if (!alertBox) {
+    alert(message);
+    return;
+  }
+  alertBox.textContent = message;
+  alertBox.className = `alert show ${type === "success" ? "alert-success" : "alert-error"}`;
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const form = document.getElementById("create-test-form");
+  if (!form) return;
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+
+    const name = form.querySelector('[name="test-name"]').value.trim();
+    const description = form.querySelector('[name="test-description"]').value.trim();
+    const fileInput = form.querySelector('input[type="file"]');
+    const file = fileInput.files[0];
+    const uniqueCode = form.querySelector('[name="unique-code"]').value.trim();
+    const rules = document.getElementById("test-rules").value.trim();
+    const cheatCount = parseInt(form.querySelector('input[name="cheat-count"]').value, 10);
+    const allowKeyboardValue = document.getElementById("allow-keyboard").value;
+
+    if (!name) return showAlert("Please enter a test name.");
+    if (!uniqueCode) return showAlert("Please enter a unique access code.");
+    if (!file) return showAlert("Please select a PDF or JSON file.");
+
+    const validExtensions = [".pdf", ".json"];
+    if (!validExtensions.some((ext) => file.name.toLowerCase().endsWith(ext))) {
+      return showAlert("Only .json or .pdf files are supported.");
+    }
+
+    const timerType = form.querySelector('input[name="timer-type"]:checked').value;
+    const overallDuration =
+      timerType === "overall"
+        ? parseInt(document.getElementById("overall-timer-input").value, 10)
+        : null;
+    const perQuestionDuration =
+      timerType === "per-question"
+        ? parseInt(document.getElementById("per-question-timer-input").value, 10)
+        : null;
+
+    if (timerType === "overall" && (!overallDuration || overallDuration <= 0)) {
+      return showAlert("Please enter a valid overall duration.");
+    }
+    if (timerType === "per-question" && (!perQuestionDuration || perQuestionDuration <= 0)) {
+      return showAlert("Please enter a valid per-question duration.");
+    }
+    if (isNaN(cheatCount) || cheatCount < 0) {
+      return showAlert("Cheat count must be 0 or higher.");
+    }
+    if (!allowKeyboardValue) {
+      return showAlert("Please select whether to allow keyboard during the test.");
+    }
+
+    const uploadData = new FormData();
+    uploadData.append("name", name);
+    uploadData.append("description", description);
+    uploadData.append("date", new Date().toISOString());
+    uploadData.append("json", file);
+    if (overallDuration !== null) uploadData.append("overallDuration", overallDuration);
+    if (perQuestionDuration !== null) uploadData.append("perQuestionDuration", perQuestionDuration);
+    uploadData.append("Rules", rules);
+    uploadData.append("cheatCount", cheatCount);
+    uploadData.append("AllowingKeyboard", allowKeyboardValue === "yes");
+    uploadData.append("uniqueCode", uniqueCode);
+
+    try {
+      const res = await fetch("/api/uploadTest", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token || ""}`,
+          Username: username,
+        },
+        body: uploadData,
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        return showAlert(data.error || `Upload failed (HTTP ${res.status})`);
+      }
+
+      showAlert("Test created successfully! Redirecting to dashboard...", "success");
+      setTimeout(() => {
+        window.location.href = "/dashboard/dashboard.html";
+      }, 700);
+    } catch (err) {
+      console.error("Upload error:", err);
+      showAlert("Error uploading test. Please check your connection and try again.");
+    }
+  });
+});

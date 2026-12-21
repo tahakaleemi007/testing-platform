@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GDG Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">Q</div>
+          <span>GDG Quiz Studio</span>
+        </div>
+        <nav class="topbar-nav">
+          <a class="btn btn-secondary btn-sm" href="/search/search.html">Browse Tests</a>
+          <a class="btn btn-primary btn-sm" href="/login.html">Creator Portal</a>
+        </nav>
+      </header>
+
+      <section class="card" style="margin-bottom: 24px">
+        <span class="badge badge-blue" style="margin-bottom: 12px">Online Assessment Platform</span>
+        <h1 class="page-title" style="font-size: 2.3rem">Run focused quizzes with real-time proctoring.</h1>
+        <p class="page-subtitle" style="max-width: 640px">
+          Attempt live assessments with overall or per-question timers, fullscreen enforcement, and instant scoring—or sign in to upload and manage tests from JSON or PDF.
+        </p>
+
+        <div class="grid-2" style="margin-top: 24px">
+          <div class="card-subtle" style="display: flex; flex-direction: column; justify-content: space-between; gap: 14px">
+            <div>
+              <h2 style="margin: 0 0 6px; font-size: 1.2rem">For Students</h2>
+              <p style="margin: 0; color: var(--text-muted); font-size: 0.94rem">
+                Pick a live quiz below or search by test name and enter your unique access code to begin.
+              </p>
+            </div>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap">
+              <a class="btn btn-primary" href="/search/search.html">Attempt a Quiz</a>
+              <a class="btn btn-secondary" href="/documentation/attempt.html">How to Attempt</a>
+            </div>
+          </div>
+
+          <div class="card-subtle" style="display: flex; flex-direction: column; justify-content: space-between; gap: 14px">
+            <div>
+              <h2 style="margin: 0 0 6px; font-size: 1.2rem">For Creators</h2>
+              <p style="margin: 0; color: var(--text-muted); font-size: 0.94rem">
+                Create accounts, upload MCQ/MSQ question banks, configure timers & cheat limits, and toggle tests live.
+              </p>
+            </div>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap">
+              <a class="btn btn-primary" href="/login.html">Create / Manage Tests</a>
+              <a class="btn btn-secondary" href="/documentation/createTest.html">Setup Guide</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap">
+          <div>
+            <h2 style="margin: 0; font-size: 1.3rem">Live Quizzes</h2>
+            <p style="margin: 4px 0 0; color: var(--text-subtle); font-size: 0.9rem">Ready to attempt right now</p>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="/search/search.html">Search All</a>
+        </div>
+
+        <div id="live-quizzes" class="grid-cards">
+          <p style="color: var(--text-subtle); margin: 0">Loading live quizzes...</p>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      async function loadLiveQuizzes() {
+        const container = document.getElementById("live-quizzes");
+        try {
+          const res = await fetch("/api/tests/live");
+          if (!res.ok) throw new Error("Failed to fetch live quizzes");
+          const tests = await res.json();
+
+          if (!Array.isArray(tests) || tests.length === 0) {
+            container.innerHTML =
+              '<div class="card-subtle" style="grid-column: 1 / -1; color: var(--text-muted)">No live quizzes found yet. Seed the SQL quiz or create a new test in the Creator Portal.</div>';
+            return;
+          }
+
+          container.innerHTML = "";
+          tests.forEach((test) => {
+            const card = document.createElement("div");
+            card.className = "card-subtle";
+            card.style.display = "flex";
+            card.style.flexDirection = "column";
+            card.style.justifyContent = "space-between";
+            card.style.gap = "12px";
+
+            const timingLabel = test.perQuestionDuration
+              ? `${test.perQuestionDuration}s / question`
+              : test.overallDuration
+              ? `${test.overallDuration} min total`
+              : "Untimed";
+
+            card.innerHTML = `
+              <div>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+                  <span class="badge badge-green">Live</span>
+                  <span class="badge badge-blue">${timingLabel}</span>
+                </div>
+                <h3 style="margin:0 0 6px; font-size:1.1rem;">${escapeHtml(test.name)}</h3>
+                <p style="margin:0; color:var(--text-muted); font-size:0.9rem;">${escapeHtml(
+                  test.description || "No description provided."
+                )}</p>
+              </div>
+              <button type="button" class="btn btn-primary btn-block">Attempt Quiz</button>
+            `;
+
+            card.querySelector("button").addEventListener("click", () => {
+              localStorage.setItem("name", test.name);
+              window.location.href = `/index.html?id=${encodeURIComponent(test._id)}`;
+            });
+
+            container.appendChild(card);
+          });
+        } catch (err) {
+          container.innerHTML =
+            '<div class="card-subtle" style="grid-column: 1 / -1; color: var(--danger)">Could not load live quizzes. Check that MongoDB is connected in .env.</div>';
+        }
+      }
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      document.addEventListener("DOMContentLoaded", loadLiveQuizzes);
+    </script>
+  </body>
+</html>

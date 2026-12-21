@@ -1,0 +1,162 @@
+[
+  {
+    "question": "Which SQL statement is used to retrieve data from a database?",
+    "a": "GET",
+    "b": "SELECT",
+    "c": "EXTRACT",
+    "d": "OPEN",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which SQL clause is used to filter rows before any grouping takes place?",
+    "a": "HAVING",
+    "b": "ORDER BY",
+    "c": "WHERE",
+    "d": "GROUP BY",
+    "correct": ["c"]
+  },
+  {
+    "question": "Which SQL keyword is used to eliminate duplicate rows from the result set?",
+    "a": "UNIQUE",
+    "b": "DISTINCT",
+    "c": "SINGLE",
+    "d": "NODUP",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which JOIN returns all rows from the left table and the matched rows from the right table (with NULLs when there is no match)?",
+    "a": "INNER JOIN",
+    "b": "RIGHT JOIN",
+    "c": "LEFT JOIN",
+    "d": "CROSS JOIN",
+    "correct": ["c"]
+  },
+  {
+    "question": "Which SQL clause is used to filter groups created by GROUP BY?",
+    "a": "WHERE",
+    "b": "HAVING",
+    "c": "FILTER",
+    "d": "LIMIT",
+    "correct": ["b"]
+  },
+  {
+    "question": "What does COUNT(*) return in SQL?",
+    "a": "Only rows where the first column is NOT NULL",
+    "b": "Only distinct rows in the table",
+    "c": "Total number of rows including rows with NULL values",
+    "d": "Number of columns in the table",
+    "correct": ["c"]
+  },
+  {
+    "question": "Which operator is used in a WHERE clause to test whether a column value is NULL?",
+    "a": "= NULL",
+    "b": "== NULL",
+    "c": "IS NULL",
+    "d": "EQUALS NULL",
+    "correct": ["c"]
+  },
+  {
+    "question": "Which SQL statements are classified as DDL (Data Definition Language)? (Select all that apply)",
+    "a": "CREATE",
+    "b": "ALTER",
+    "c": "DROP",
+    "d": "INSERT",
+    "correct": ["a", "b", "c"]
+  },
+  {
+    "question": "What is the main difference between DELETE and TRUNCATE in SQL?",
+    "a": "DELETE removes the table structure, while TRUNCATE removes only rows",
+    "b": "DELETE can filter rows with a WHERE clause and logs individual row deletions; TRUNCATE removes all rows faster without a WHERE clause",
+    "c": "TRUNCATE can be used with WHERE, whereas DELETE cannot",
+    "d": "There is no difference; they are aliases",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which constraint ensures that all values in a column are unique and cannot be NULL?",
+    "a": "FOREIGN KEY",
+    "b": "CHECK",
+    "c": "PRIMARY KEY",
+    "d": "DEFAULT",
+    "correct": ["c"]
+  },
+  {
+    "question": "Which SQL keyword sorts the result set in descending order?",
+    "a": "SORT DESC",
+    "b": "ORDER BY column DESC",
+    "c": "GROUP BY column DESC",
+    "d": "REVERSE",
+    "correct": ["b"]
+  },
+  {
+    "question": "What does the wildcard '%' represent in a SQL LIKE pattern?",
+    "a": "Exactly one character",
+    "b": "Zero or more characters",
+    "c": "Only numeric digits",
+    "d": "Any single whitespace character",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which SQL set operator combines the results of two SELECT queries and removes duplicates?",
+    "a": "UNION ALL",
+    "b": "UNION",
+    "c": "JOIN",
+    "d": "MERGE",
+    "correct": ["b"]
+  },
+  {
+    "question": "In SQL, what is the standard logical evaluation order of query clauses?",
+    "a": "SELECT -> FROM -> WHERE -> GROUP BY -> HAVING -> ORDER BY",
+    "b": "FROM -> WHERE -> GROUP BY -> HAVING -> SELECT -> ORDER BY",
+    "c": "WHERE -> FROM -> SELECT -> GROUP BY -> ORDER BY -> HAVING",
+    "d": "FROM -> SELECT -> WHERE -> ORDER BY -> GROUP BY -> HAVING",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which of the following are valid SQL aggregate functions? (Select all that apply)",
+    "a": "SUM()",
+    "b": "AVG()",
+    "c": "MAX()",
+    "d": "LOWER()",
+    "correct": ["a", "b", "c"]
+  },
+  {
+    "question": "What is the primary purpose of a database INDEX on a table column?",
+    "a": "To enforce foreign key referential integrity",
+    "b": "To speed up data retrieval queries at the cost of extra storage and slower writes",
+    "c": "To encrypt sensitive column values automatically",
+    "d": "To compress table rows and remove duplicates",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which SQL command is used to save changes made in a transaction permanently?",
+    "a": "SAVE",
+    "b": "COMMIT",
+    "c": "ROLLBACK",
+    "d": "GRANT",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which normalization form requires eliminating partial dependencies on a composite primary key?",
+    "a": "First Normal Form (1NF)",
+    "b": "Second Normal Form (2NF)",
+    "c": "Third Normal Form (3NF)",
+    "d": "Boyce-Codd Normal Form (BCNF)",
+    "correct": ["b"]
+  },
+  {
+    "question": "Which SQL window function assigns a unique sequential integer to rows within a partition without gaps even when ties exist?",
+    "a": "RANK()",
+    "b": "DENSE_RANK()",
+    "c": "ROW_NUMBER()",
+    "d": "NTILE()",
+    "correct": ["c"]
+  },
+  {
+    "question": "What does COALESCE(col1, col2, 'N/A') return?",
+    "a": "The concatenation of col1, col2, and 'N/A'",
+    "b": "The first non-NULL expression from left to right",
+    "c": "Always 'N/A' if any column is NULL",
+    "d": "The largest value among the arguments",
+    "correct": ["b"]
+  }
+]

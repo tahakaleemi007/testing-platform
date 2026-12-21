@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Attempt Quiz · GDG Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div
+      id="fs-exit-overlay"
+      style="
+        display: none;
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.92);
+        backdrop-filter: blur(6px);
+        z-index: 9999;
+        color: #ffffff;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        text-align: center;
+        padding: 24px;
+      "
+    >
+      <div class="card" style="max-width: 420px; color: var(--text); text-align: center">
+        <span class="badge badge-red" style="margin-bottom: 12px">Proctoring Alert</span>
+        <h2 style="margin: 0 0 8px">Fullscreen Required</h2>
+        <p style="margin: 0 0 18px; color: var(--text-muted); font-size: 0.95rem">
+          You exited fullscreen mode. Re-enter fullscreen to continue your quiz.
+        </p>
+        <button id="re-enter" type="button" class="btn btn-primary btn-block">Re-enter Fullscreen</button>
+      </div>
+    </div>
+
+    <div class="app-shell-narrow" style="max-width: 780px">
+      <header class="topbar" id="quiz-topbar">
+        <a class="brand" href="/page.html" style="text-decoration: none">
+          <div class="brand-mark">Q</div>
+          <span id="header-exam-name">GDG Quiz Studio</span>
+        </a>
+        <nav class="topbar-nav">
+          <a class="btn btn-secondary btn-sm" href="/search/search.html">Change Quiz</a>
+        </nav>
+      </header>
+
+      <div id="setup-container" class="card">
+        <div id="exam-banner" style="margin-bottom: 20px">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px" id="exam-badges"></div>
+          <h1 class="page-title" id="exam-title">Loading Quiz...</h1>
+          <p class="page-subtitle" id="exam-description" style="margin-bottom: 10px"></p>
+        </div>
+
+        <div id="setup-alert" class="alert"></div>
+
+        <form id="user-form">
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="name">Full Name *</label>
+              <input class="input" type="text" id="name" placeholder="Enter your name" required />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="branch">Branch *</label>
+              <input class="input" type="text" id="branch" placeholder="e.g. CSE / IT" required />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="email">Email Address *</label>
+              <input class="input" type="email" id="email" placeholder="you@ietdavv.edu.in" required />
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="year">Year *</label>
+              <select class="select" id="year" required>
+                <option value="1">1st Year</option>
+                <option value="2">2nd Year</option>
+                <option value="3">3rd Year</option>
+                <option value="4">4th Year</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="unique-code">Unique Access Code *</label>
+            <input class="input" type="text" id="unique-code" placeholder="Enter test access code (e.g. SQL2026)" required />
+          </div>
+
+          <div class="card-subtle" style="margin: 20px 0">
+            <h3 style="margin: 0 0 10px; font-size: 1rem">Quiz Rules</h3>
+            <p id="exam-custom-rules" style="margin: 0 0 10px; color: var(--text-muted); font-size: 0.9rem; display: none"></p>
+            <ul style="margin: 0; padding-left: 18px; color: var(--text-muted); font-size: 0.9rem; display: grid; gap: 6px">
+              <li>Enter your real name, branch, email, and the test's unique access code.</li>
+              <li>Stay in <strong>fullscreen mode</strong> throughout the assessment.</li>
+              <li>Leaving fullscreen or attempting dev-tools shortcuts counts toward the cheat limit and triggers auto-submission when exceeded.</li>
+              <li>Supports single-choice (<strong>MCQ</strong>) and multiple-choice (<strong>MSQ</strong>) questions.</li>
+            </ul>
+          </div>
+
+          <button type="submit" id="start-btn" class="btn btn-primary btn-block">Start Assessment</button>
+        </form>
+      </div>
+
+      <div id="quiz-section" class="card" style="display: none">
+        <div class="quiz-header">
+          <div>
+            <h2 id="quiz-title" style="margin: 0 0 4px; font-size: 1.3rem">Quiz</h2>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--text-muted); font-size: 0.88rem">
+              <span id="question-counter">Question <strong id="current-question">1</strong> of <strong id="total-questions">--</strong></span>
+              <span>·</span>
+              <span id="cheat-count" class="badge badge-red">Cheating Attempts: 0/3</span>
+            </div>
+          </div>
+          <div style="text-align: right">
+            <div id="timer-label" style="font-size: 0.78rem; color: var(--text-subtle); margin-bottom: 4px">Time Left</div>
+            <div id="timer-text" class="timer-pill">--:--</div>
+          </div>
+        </div>
+
+        <div id="progress-bar-container" class="progress-track">
+          <div id="progress-bar" class="progress-fill"></div>
+        </div>
+
+        <div id="cheat-warning" class="alert alert-error" style="text-align: center">
+          Proctoring warning recorded! Stay in fullscreen and do not switch tabs.
+        </div>
+
+        <div class="question"></div>
+
+        <div class="nav-buttons">
+          <button type="button" class="btn btn-secondary" onclick="prevQuestion()" id="prevBtn" style="display: none">
+            &larr; Previous
+          </button>
+          <div style="display: flex; gap: 10px; margin-left: auto">
+            <button type="button" class="btn btn-primary" onclick="nextQuestion()" id="nextBtn">
+              Next &rarr;
+            </button>
+            <button id="submitBtn" type="button" class="btn btn-success hide" onclick="submitQuiz()">
+              Submit Quiz
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="/script1.js"></script>
+  </body>
+</html>
