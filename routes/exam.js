@@ -1,16 +1,18 @@
 const express = require("express");
 const Exam = require("../models/Test");
-  
+const { requireAdmin } = require("./auth");
 
 const router = express.Router();
 
-router.get("exam/:username", async (req, res) => {
+router.get("/:username", requireAdmin, async (req, res) => {
   try {
-    const exam = await Exam.findOne({ username: req.params.username });
-    if (!exam) return res.status(404).json({ message: "Not found" });
-    res.json(exam);
+    const exams = await Exam.find({ username: req.params.username }).sort({ date: -1 });
+    if (!exams || exams.length === 0) {
+      return res.status(404).json({ message: "Not found" });
+    }
+    return res.json(exams);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: err.message });
   }
 });
 

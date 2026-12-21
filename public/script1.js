@@ -73,7 +73,11 @@ async function preloadExamMetadata() {
     }
 
     exam = data;
-    questions = typeof data.json === "string" ? JSON.parse(data.json) : data.json || [];
+    questions = Array.isArray(data.questions)
+      ? data.questions
+      : typeof data.json === "string"
+      ? JSON.parse(data.json)
+      : data.json || [];
     testDuration = data.overallDuration || null;
     perQuestionDuration = data.perQuestionDuration || null;
     keyboardPermission = Boolean(data.AllowingKeyboard);
@@ -112,7 +116,10 @@ function showQuestion() {
   if (!questions || !questions[index]) return;
 
   const q = questions[index];
-  const isMulti = Array.isArray(q.correct) && q.correct.length > 1;
+  const isMulti =
+    typeof q.isMultiple === "boolean"
+      ? q.isMultiple
+      : Array.isArray(q.correct) && q.correct.length > 1;
   const inputType = isMulti ? "checkbox" : "radio";
   const categoryLabel = isMulti ? "MSQ · Select all that apply" : "MCQ · Single choice";
   const savedAnswers = Array.isArray(userAnswers[index]) ? userAnswers[index] : [];
@@ -161,7 +168,6 @@ function showQuestion() {
   const nextBtn = document.getElementById("nextBtn");
   const submitBtn = document.getElementById("submitBtn");
 
-  // Allow Previous navigation unless in strict per-question rapid-fire mode
   if (perQuestionDuration) {
     prevBtn.style.display = "none";
   } else {
@@ -253,20 +259,6 @@ function moveToPrevQuestion() {
   showQuestion();
 }
 
-function calculateScore() {
-  let correctAnswers = 0;
-  for (let i = 0; i < questions.length; i++) {
-    const expected = [...(questions[i].correct || [])].sort();
-    const given = [...(userAnswers[i] || [])].sort();
-    if (expected.length > 0 && JSON.stringify(expected) === JSON.stringify(given)) {
-      correctAnswers++;
-    }
-  }
-  const scorePercentage =
-    questions.length > 0 ? Math.round((correctAnswers / questions.length) * 100) : 0;
-  return { correctAnswers, scorePercentage };
-}
-
 async function submitAnswers(reason = "Manual submission") {
   if (isSubmitting) return;
   isSubmitting = true;
@@ -274,7 +266,6 @@ async function submitAnswers(reason = "Manual submission") {
   clearInterval(timerInterval);
   getUserAnswer();
 
-  const { correctAnswers, scorePercentage } = calculateScore();
   const name = document.getElementById("name").value.trim();
   const branch = document.getElementById("branch").value.trim();
   const year = parseInt(document.getElementById("year").value, 10);
@@ -288,7 +279,6 @@ async function submitAnswers(reason = "Manual submission") {
     email,
     uniqueCode,
     answers: userAnswers,
-    score: scorePercentage,
     cheatCount,
     examName: exam?.name || localStorage.getItem("name") || "Unknown Exam",
   };
@@ -300,18 +290,18 @@ async function submitAnswers(reason = "Manual submission") {
       body: JSON.stringify(payload),
     });
 
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || "Submission failed");
+      throw new Error(data.error || "Submission failed");
     }
 
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
         examName: payload.examName,
-        score: scorePercentage,
-        correctAnswers,
-        totalQuestions: questions.length,
+        score: data.score ?? 0,
+        correctAnswers: data.correctAnswers ?? 0,
+        totalQuestions: data.totalQuestions ?? questions.length,
         reason,
       })
     );
@@ -438,8 +428,22 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const enteredCode = document.getElementById("unique-code").value.trim();
-    if (exam.uniqueCode && enteredCode !== exam.uniqueCode) {
-      return showSetupError(`Invalid unique access code for "${exam.name}".`);
+    if (!enteredCode) {
+      return showSetupError("Please enter the unique access code.");
+    }
+
+    try {
+      const verifyRes = await fetch("/api/exam/verify-code", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ examName: exam.name, uniqueCode: enteredCode }),
+      });
+      const verifyData = await verifyRes.json();
+      if (!verifyRes.ok || !verifyData.valid) {
+        return showSetupError(verifyData.error || `Invalid unique access code for "${exam.name}".`);
+      }
+    } catch {
+      return showSetupError("Unable to verify access code. Please try again.");
     }
 
     keyBlock = true;

@@ -6,6 +6,7 @@ const Test = require("../models/Test");
 const fs = require("fs").promises;
 const fsSync = require("fs"); // for sync folder checks
 const pdfParse = require("pdf-parse");
+const { requireAdmin } = require("./auth");
 
 // Setup file upload destination
 const storage = multer.diskStorage({
@@ -25,9 +26,9 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage });
 
-router.post("/", upload.single("json"), async (req, res) => {
+router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
   try {
-    const username = req.headers.username;
+    const username = req.admin.username;
 
     const {
       name,
@@ -130,7 +131,7 @@ router.post("/", upload.single("json"), async (req, res) => {
     }
 
     const testData = new Test({
-      username: username || "defaultUser",
+      username,
       name: name.trim(),
       description,
       date: date || new Date(),

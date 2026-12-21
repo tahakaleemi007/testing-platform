@@ -1,5 +1,12 @@
-const token = localStorage.getItem("token");
-const username = localStorage.getItem("username") || "admin";
+function getAuthToken() {
+  return localStorage.getItem("token");
+}
+
+function redirectToLogin() {
+  localStorage.removeItem("token");
+  localStorage.removeItem("username");
+  window.location.href = "/login.html";
+}
 
 function showAlert(message, type = "error") {
   const alertBox = document.getElementById("create-alert");
@@ -11,7 +18,31 @@ function showAlert(message, type = "error") {
   alertBox.className = `alert show ${type === "success" ? "alert-success" : "alert-error"}`;
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
+  const token = getAuthToken();
+  if (!token) {
+    redirectToLogin();
+    return;
+  }
+
+  try {
+    const verifyRes = await fetch("/api/auth/verify", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!verifyRes.ok) {
+      redirectToLogin();
+      return;
+    }
+  } catch {
+    redirectToLogin();
+    return;
+  }
+
+  const logoutBtn = document.getElementById("logout-btn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", redirectToLogin);
+  }
+
   const form = document.getElementById("create-test-form");
   if (!form) return;
 
@@ -75,11 +106,15 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch("/api/uploadTest", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token || ""}`,
-          Username: username,
+          Authorization: `Bearer ${getAuthToken()}`,
         },
         body: uploadData,
       });
+
+      if (res.status === 401) {
+        redirectToLogin();
+        return;
+      }
 
       const data = await res.json();
       if (!res.ok) {

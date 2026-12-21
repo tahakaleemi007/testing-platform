@@ -3,37 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Creator Portal · GDG Quiz Studio</title>
+    <title>Admin Sign In · GDG Quiz Studio</title>
     <link rel="stylesheet" href="/style.css" />
-    <style>
-      .tabs {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 6px;
-        background: var(--surface-muted);
-        border: 1px solid var(--border);
-        border-radius: var(--radius-sm);
-        padding: 4px;
-        margin-bottom: 20px;
-      }
-      .tab-btn {
-        border: none;
-        background: transparent;
-        padding: 9px 12px;
-        border-radius: 7px;
-        font-family: inherit;
-        font-size: 0.92rem;
-        font-weight: 600;
-        color: var(--text-muted);
-        cursor: pointer;
-        transition: background 0.15s, color 0.15s;
-      }
-      .tab-btn.active {
-        background: var(--surface);
-        color: var(--primary);
-        box-shadow: var(--shadow-sm);
-      }
-    </style>
   </head>
   <body>
     <div class="app-shell-narrow" style="max-width: 460px; padding-top: 56px">
@@ -41,14 +12,11 @@
         <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 18px">
           <div class="brand-mark">Q</div>
           <div>
-            <h1 style="margin: 0; font-size: 1.35rem">Creator Portal</h1>
-            <p style="margin: 0; color: var(--text-subtle); font-size: 0.85rem">Sign in or create a creator account</p>
+            <h1 style="margin: 0; font-size: 1.35rem">Admin Sign In</h1>
+            <p style="margin: 0; color: var(--text-subtle); font-size: 0.85rem">
+              Sign in with the admin credentials to create and manage quizzes
+            </p>
           </div>
-        </div>
-
-        <div class="tabs">
-          <button type="button" class="tab-btn active" id="tab-login" onclick="switchTab('login')">Login</button>
-          <button type="button" class="tab-btn" id="tab-signup" onclick="switchTab('signup')">Sign Up</button>
         </div>
 
         <div id="auth-alert" class="alert"></div>
@@ -56,28 +24,30 @@
         <form id="login-form">
           <div class="field">
             <label class="field-label" for="loginUser">Username</label>
-            <input class="input" id="loginUser" type="text" placeholder="Enter username" autocomplete="username" required />
+            <input
+              class="input"
+              id="loginUser"
+              type="text"
+              placeholder="admin"
+              autocomplete="username"
+              required
+            />
           </div>
           <div class="field">
             <label class="field-label" for="loginPass">Password</label>
-            <input class="input" id="loginPass" type="password" placeholder="Enter password" autocomplete="current-password" required />
+            <input
+              class="input"
+              id="loginPass"
+              type="password"
+              placeholder="Enter admin password"
+              autocomplete="current-password"
+              required
+            />
           </div>
-          <button class="btn btn-primary btn-block" type="submit">Login to Studio</button>
+          <button class="btn btn-primary btn-block" type="submit">Sign In</button>
         </form>
 
-        <form id="signup-form" class="hide">
-          <div class="field">
-            <label class="field-label" for="signupUser">Choose Username</label>
-            <input class="input" id="signupUser" type="text" placeholder="e.g. prof_sharma" autocomplete="username" required />
-          </div>
-          <div class="field">
-            <label class="field-label" for="signupPass">Password</label>
-            <input class="input" id="signupPass" type="password" placeholder="Minimum 4 characters" autocomplete="new-password" minlength="4" required />
-          </div>
-          <button class="btn btn-primary btn-block" type="submit">Create Account</button>
-        </form>
-
-        <div style="margin-top: 16px; display: flex; justify-content: space-between; align-items: center; gap: 10px">
+        <div style="margin-top: 16px">
           <a class="btn btn-secondary btn-sm btn-block" href="/page.html">← Back to Home</a>
         </div>
       </div>
@@ -92,17 +62,26 @@
         alertBox.className = `alert show ${type === "success" ? "alert-success" : "alert-error"}`;
       }
 
-      function switchTab(mode) {
-        alertBox.className = "alert";
-        const isLogin = mode === "login";
-        document.getElementById("tab-login").classList.toggle("active", isLogin);
-        document.getElementById("tab-signup").classList.toggle("active", !isLogin);
-        document.getElementById("login-form").classList.toggle("hide", !isLogin);
-        document.getElementById("signup-form").classList.toggle("hide", isLogin);
-      }
+      document.addEventListener("DOMContentLoaded", async () => {
+        const existingToken = localStorage.getItem("token");
+        if (existingToken) {
+          try {
+            const res = await fetch(`${API}/verify`, {
+              headers: { Authorization: `Bearer ${existingToken}` },
+            });
+            if (res.ok) {
+              window.location.href = "/create-test.html";
+              return;
+            }
+          } catch {}
+          localStorage.removeItem("token");
+          localStorage.removeItem("username");
+        }
+      });
 
       document.getElementById("login-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        alertBox.className = "alert";
         const username = document.getElementById("loginUser").value.trim();
         const password = document.getElementById("loginPass").value;
         try {
@@ -112,38 +91,15 @@
             body: JSON.stringify({ username, password }),
           });
           const data = await res.json();
-          if (data.token) {
+          if (res.ok && data.token) {
             localStorage.setItem("token", data.token);
             localStorage.setItem("username", data.username || username);
             window.location.href = "/create-test.html";
           } else {
-            showMessage(data.error || "Login failed.");
+            showMessage(data.error || "Sign in failed.");
           }
         } catch {
-          showMessage("Network error while logging in.");
-        }
-      });
-
-      document.getElementById("signup-form").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const username = document.getElementById("signupUser").value.trim();
-        const password = document.getElementById("signupPass").value;
-        try {
-          const res = await fetch(`${API}/signup`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ username, password }),
-          });
-          const data = await res.json();
-          if (res.ok) {
-            showMessage("Account created! You can now log in.", "success");
-            document.getElementById("loginUser").value = username;
-            switchTab("login");
-          } else {
-            showMessage(data.error || "Sign up failed.");
-          }
-        } catch {
-          showMessage("Network error while creating account.");
+          showMessage("Network error while signing in.");
         }
       });
     </script>

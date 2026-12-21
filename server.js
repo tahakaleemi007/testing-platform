@@ -1,23 +1,25 @@
-require('dotenv').config();
+require("dotenv").config();
 const express = require("express");
-const mongoose = require('mongoose');
-const authRoutes = require('./routes/auth');
-const uploadTestRoutes = require('./routes/uploadTest');
-const examRoutes = require('./routes/exam');
-const Exam = require('./models/Test');
-const StudentResponse = require('./models/StudentResponse'); // Import the StudentResponse model
-
+const mongoose = require("mongoose");
 const path = require("path");
-const axios = require("axios");
 const cors = require("cors");
+
+const authRoutes = require("./routes/auth");
+const { requireAdmin, getJwtSecret } = require("./routes/auth");
+const uploadTestRoutes = require("./routes/uploadTest");
+const examRoutes = require("./routes/exam");
+const Exam = require("./models/Test");
+const StudentResponse = require("./models/StudentResponse");
+
+// Validate JWT_SECRET configuration on startup
+getJwtSecret();
 
 const app = express();
 
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-app.use(cors()); // Enable CORS (be cautious in production)
-
+app.use(cors());
 
 let dbConnectPromise = null;
 async function ensureDbConnected() {
@@ -37,6 +39,46 @@ async function ensureDbConnected() {
   await dbConnectPromise;
 }
 
+function parseExamQuestions(rawJson) {
+  if (Array.isArray(rawJson)) return rawJson;
+  if (typeof rawJson === "string") {
+    try {
+      const parsed = JSON.parse(rawJson);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function sanitizeQuestionsForStudent(questions) {
+  return questions.map((q) => ({
+    question: q.question,
+    a: q.a,
+    b: q.b,
+    c: q.c,
+    d: q.d,
+    isMultiple: Array.isArray(q.correct) && q.correct.length > 1,
+  }));
+}
+
+function scoreExamSubmission(questions, userAnswers) {
+  let correctAnswers = 0;
+  for (let i = 0; i < questions.length; i++) {
+    const expected = [...(questions[i]?.correct || [])].map(String).sort();
+    const given = Array.isArray(userAnswers?.[i])
+      ? [...userAnswers[i]].map(String).sort()
+      : [];
+    if (expected.length > 0 && JSON.stringify(expected) === JSON.stringify(given)) {
+      correctAnswers++;
+    }
+  }
+  const scorePercentage =
+    questions.length > 0 ? Math.round((correctAnswers / questions.length) * 100) : 0;
+  return { correctAnswers, scorePercentage, totalQuestions: questions.length };
+}
+
 app.use(async (req, res, next) => {
   if (req.path.startsWith("/api") || req.path === "/submit") {
     await ensureDbConnected();
@@ -44,100 +86,110 @@ app.use(async (req, res, next) => {
   next();
 });
 
-app.use('/api/uploadTest', uploadTestRoutes);
-app.use('/api/auth', authRoutes);
+app.use("/api/uploadTest", uploadTestRoutes);
+app.use("/api/auth", authRoutes);
 app.use("/api/exam", examRoutes);
-
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
-
-// const GOOGLE_SCRIPT_URL =
-//   "https://script.google.com/macros/s/AKfycby6QIzkGDEH324qRh2UJTM8y6q1ZS6gMOVDzTo0FJOebhFdCDyukjwK0xi0kBmaBieD/exec";
 
 ensureDbConnected();
 
+// Student: verify unique access code without exposing it
+app.post("/api/exam/verify-code", async (req, res) => {
+  try {
+    const { examName, uniqueCode } = req.body || {};
+    if (typeof examName !== "string" || typeof uniqueCode !== "string") {
+      return res.status(400).json({ valid: false, error: "Exam name and access code are required." });
+    }
+    const exam = await Exam.findOne({
+      name: { $regex: new RegExp(`^${examName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+    });
+    if (!exam || !exam.isLive) {
+      return res.status(404).json({ valid: false, error: "Live exam not found." });
+    }
+    if (exam.uniqueCode && uniqueCode.trim() !== exam.uniqueCode) {
+      return res.status(403).json({ valid: false, error: "Invalid unique access code." });
+    }
+    return res.json({ valid: true });
+  } catch (err) {
+    return res.status(500).json({ valid: false, error: "Failed to verify access code." });
+  }
+});
 
-// Submit Answers
+// Student: submit answers (scored server-side)
 app.post("/submit", async (req, res) => {
   try {
-    const { name, branch, year, email, cheatCount, score, answers, examName, uniqueCode } = req.body;
+    const { name, branch, year, email, cheatCount, answers, examName, uniqueCode } = req.body || {};
 
-    console.log("Received submission:", { name, branch, year, email, cheatCount, score, answersLength: answers?.length }); // Debug log
-
-    // Validate required fields
-    if (!name || !branch || !year || !email || !uniqueCode) {
-      console.log("Missing required fields");
+    if (!name || !branch || !year || !email || !uniqueCode || !examName) {
       return res.status(400).json({ error: "Missing required fields." });
     }
 
-    // Validate email format
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
-      console.log("Invalid email format:", email);
+    if (typeof email !== "string" || !emailRegex.test(email)) {
       return res.status(400).json({ error: "Invalid email format." });
     }
 
-    // Validate year (should be a number between 1-4)
-    if (typeof year !== 'number' || year < 1 || year > 4) {
-      console.log("Invalid year:", year);
+    if (typeof year !== "number" || year < 1 || year > 4) {
       return res.status(400).json({ error: "Year must be a number between 1 and 4." });
     }
 
-    // Validate score (should be a number and within reasonable range)
-    if (score !== undefined && (typeof score !== 'number' || score < 0 || score > 100)) {
-      console.log("Invalid score:", score);
-      return res.status(400).json({ error: "Score must be a number between 0 and 100." });
-    }
-
-    // Validate cheatCount (should be a non-negative number)
-    if (cheatCount !== undefined && (typeof cheatCount !== 'number' || cheatCount < 0)) {
-      console.log("Invalid cheat count:", cheatCount);
+    if (cheatCount !== undefined && (typeof cheatCount !== "number" || cheatCount < 0)) {
       return res.status(400).json({ error: "Cheat count must be a non-negative number." });
     }
 
-    // Store data in the StudentResponse collection
+    const escapedName = String(examName).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exam = await Exam.findOne({ name: { $regex: new RegExp(`^${escapedName}$`, "i") } });
+    if (!exam || !exam.isLive) {
+      return res.status(404).json({ error: "Live exam not found." });
+    }
+
+    if (exam.uniqueCode && String(uniqueCode).trim() !== exam.uniqueCode) {
+      return res.status(403).json({ error: "Invalid unique access code." });
+    }
+
+    const examQuestions = parseExamQuestions(exam.json);
+    const { correctAnswers, scorePercentage, totalQuestions } = scoreExamSubmission(
+      examQuestions,
+      answers
+    );
+
     const studentResponse = new StudentResponse({
-      name,
-      branch,
+      name: String(name).trim(),
+      branch: String(branch).trim(),
       year,
-      email,
+      email: email.trim(),
       cheatCount: cheatCount || 0,
-      score: score || 0,
-      answers: answers || [],
-      examName: examName || "Unknown Exam", // Ensure examName is provided
+      score: scorePercentage,
+      answers: Array.isArray(answers) ? answers : [],
+      examName: exam.name,
     });
 
-    await studentResponse.save(); // Save the response to the database
-    console.log("Student response saved successfully");
+    await studentResponse.save();
 
-    return res.status(200).json({ message: "Data submitted successfully." });
+    return res.status(200).json({
+      message: "Data submitted successfully.",
+      score: scorePercentage,
+      correctAnswers,
+      totalQuestions,
+    });
   } catch (err) {
     console.error("Submit error:", err.message);
-    console.error("Full error:", err); // More detailed error logging
-    
-    // Handle duplicate key error (if email is unique)
     if (err.code === 11000) {
       return res.status(409).json({ error: "Student response already exists for this email." });
     }
-    
-    res.status(500).json({ error: "Submission failed." });
+    return res.status(500).json({ error: "Submission failed." });
   }
 });
 
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "./public/page.html"));
 });
-app.use(express.static(path.join(__dirname, "public"))); // Serve frontend
-
+app.use(express.static(path.join(__dirname, "public")));
 
 // Report Cheating
 app.post("/cheat", async (req, res) => {
   try {
-    const { studentEmail, examId, eventType, description } = req.body;
-    
-    // Log cheating event (you could save to CheatEvent schema here)
+    const { studentEmail, examId, eventType, description } = req.body || {};
     console.log("Cheating reported:", { studentEmail, examId, eventType, description });
-    
-    // TODO: Implement actual cheating logic here
     res.status(200).send("Cheating reported");
   } catch (err) {
     console.error("Cheating error:", err.message);
@@ -145,35 +197,32 @@ app.post("/cheat", async (req, res) => {
   }
 });
 
-// post request ot get all the tests sorted by username
-app.post("/api/getAllTests", async (req, res) => {
+// Admin: get all tests for authenticated admin
+app.post("/api/getAllTests", requireAdmin, async (req, res) => {
   try {
-    const username = req.headers.username;
-    if (!username) return res.status(400).json({ error: "Username required" });
-
-    const tests = await Exam.find({ username }).sort({ date: -1 });
-    res.status(200).json(tests);
+    const tests = await Exam.find({ username: req.admin.username }).sort({ date: -1 });
+    return res.status(200).json(tests);
   } catch (err) {
-    res.status(500).json({ error: "Failed to fetch tests" });
+    return res.status(500).json({ error: "Failed to fetch tests" });
   }
 });
 
-// Delete a test by ID
-app.delete("/api/deleteTest/:id", async (req, res) => {
+// Admin: delete a test by ID
+app.delete("/api/deleteTest/:id", requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const deleted = await Exam.findByIdAndDelete(id);
     if (!deleted) {
       return res.status(404).json({ success: false, message: "Test not found" });
     }
-    res.json({ success: true, message: "Test deleted successfully" });
+    return res.json({ success: true, message: "Test deleted successfully" });
   } catch (err) {
-    res.status(500).json({ success: false, message: "Server error" });
+    return res.status(500).json({ success: false, message: "Server error" });
   }
 });
 
-// Toggle the isLive status of a test by ID
-app.patch("/api/toggleLive/:id", async (req, res) => {
+// Admin: toggle isLive status by ID
+app.patch("/api/toggleLive/:id", requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const test = await Exam.findById(id);
@@ -182,9 +231,9 @@ app.patch("/api/toggleLive/:id", async (req, res) => {
     }
     test.isLive = !test.isLive;
     await test.save();
-    res.json({ success: true, isLive: test.isLive });
+    return res.json({ success: true, isLive: test.isLive });
   } catch (err) {
-    res.status(500).json({ success: false, message: "Server error" });
+    return res.status(500).json({ success: false, message: "Server error" });
   }
 });
 
@@ -196,34 +245,52 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// List all currently live tests (metadata only, without exposing answers)
+// Student: list live tests (no answers, no uniqueCode)
 app.get("/api/tests/live", async (req, res) => {
   try {
     const tests = await Exam.find({ isLive: true })
       .select("name description date overallDuration perQuestionDuration AllowingKeyboard cheatCount Rules username")
       .sort({ date: -1 });
-    res.json(tests);
+    return res.json(tests);
   } catch (err) {
-    res.status(500).json({ error: "Failed to fetch live tests" });
+    return res.status(500).json({ error: "Failed to fetch live tests" });
   }
 });
 
-// Get exam by name (case-insensitive, returns first match)
+// Student: get sanitized exam by name (never exposes correct answers or uniqueCode)
 app.get("/api/examByName/:name", async (req, res) => {
   try {
-    const name = req.params.name;
-    // Case-insensitive search for the first matching exam
-    const exam = await Exam.findOne({ name: { $regex: new RegExp(`^${name}$`, "i") } });
+    const escapedName = req.params.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const exam = await Exam.findOne({ name: { $regex: new RegExp(`^${escapedName}$`, "i") } });
     if (!exam) {
       return res.status(404).json({ error: "Exam not found" });
     }
-    res.json(exam);
+    if (!exam.isLive) {
+      return res.json({
+        _id: exam._id,
+        name: exam.name,
+        isLive: false,
+      });
+    }
+
+    const sanitizedQuestions = sanitizeQuestionsForStudent(parseExamQuestions(exam.json));
+    return res.json({
+      _id: exam._id,
+      name: exam.name,
+      description: exam.description,
+      date: exam.date,
+      overallDuration: exam.overallDuration,
+      perQuestionDuration: exam.perQuestionDuration,
+      Rules: exam.Rules,
+      cheatCount: exam.cheatCount,
+      AllowingKeyboard: exam.AllowingKeyboard,
+      isLive: exam.isLive,
+      questions: sanitizedQuestions,
+    });
   } catch (err) {
-    res.status(500).json({ error: "Server error" });
+    return res.status(500).json({ error: "Server error" });
   }
 });
-
-
 
 const PORT = process.env.PORT || 3000;
 if (!process.env.VERCEL && require.main === module) {
@@ -233,3 +300,5 @@ if (!process.env.VERCEL && require.main === module) {
 }
 
 module.exports = app;
+module.exports.sanitizeQuestionsForStudent = sanitizeQuestionsForStudent;
+module.exports.scoreExamSubmission = scoreExamSubmission;

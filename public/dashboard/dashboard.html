@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Creator Dashboard · GDG Quiz Studio</title>
+    <title>Admin Dashboard · GDG Quiz Studio</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
@@ -14,9 +14,10 @@
           <span>GDG Quiz Studio</span>
         </a>
         <nav class="topbar-nav">
-          <span id="user-badge" class="badge badge-blue">Creator</span>
+          <span id="user-badge" class="badge badge-blue">@admin</span>
           <a class="btn btn-primary btn-sm" href="/create-test.html">+ New Test</a>
           <a class="btn btn-secondary btn-sm" href="/page.html">Home</a>
+          <button type="button" class="btn btn-danger btn-sm" id="logout-btn">Sign Out</button>
         </nav>
       </header>
 
@@ -37,8 +38,16 @@
     </div>
 
     <script>
+      function redirectToLogin() {
+        localStorage.removeItem("token");
+        localStorage.removeItem("username");
+        window.location.href = "/login.html";
+      }
+
+      const token = localStorage.getItem("token");
       const username = localStorage.getItem("username") || "admin";
       document.getElementById("user-badge").textContent = `@${username}`;
+      document.getElementById("logout-btn").addEventListener("click", redirectToLogin);
 
       const testList = document.getElementById("test-list");
       const alertBox = document.getElementById("dashboard-alert");
@@ -61,14 +70,33 @@
       }
 
       async function loadTests() {
+        if (!token) {
+          redirectToLogin();
+          return;
+        }
+
         try {
+          const verifyRes = await fetch("/api/auth/verify", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!verifyRes.ok) {
+            redirectToLogin();
+            return;
+          }
+
           const res = await fetch("/api/getAllTests", {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              username: username,
+              Authorization: `Bearer ${token}`,
             },
           });
+
+          if (res.status === 401) {
+            redirectToLogin();
+            return;
+          }
+
           const tests = await res.json();
 
           if (!Array.isArray(tests) || tests.length === 0) {
@@ -120,7 +148,14 @@
 
             card.querySelector(".btn-delete").addEventListener("click", async () => {
               if (!confirm(`Delete "${test.name}"?`)) return;
-              const delRes = await fetch(`/api/deleteTest/${test._id}`, { method: "DELETE" });
+              const delRes = await fetch(`/api/deleteTest/${test._id}`, {
+                method: "DELETE",
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              if (delRes.status === 401) {
+                redirectToLogin();
+                return;
+              }
               const result = await delRes.json();
               if (result.success) {
                 card.remove();
@@ -133,8 +168,15 @@
             card.querySelector(".btn-toggle").addEventListener("click", async () => {
               const togRes = await fetch(`/api/toggleLive/${test._id}`, {
                 method: "PATCH",
-                headers: { "Content-Type": "application/json" },
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${token}`,
+                },
               });
+              if (togRes.status === 401) {
+                redirectToLogin();
+                return;
+              }
               const result = await togRes.json();
               if (result.success) {
                 test.isLive = result.isLive;
