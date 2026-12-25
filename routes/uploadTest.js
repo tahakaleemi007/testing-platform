@@ -7,6 +7,10 @@ const fs = require("fs").promises;
 const fsSync = require("fs"); // for sync folder checks
 const pdfParse = require("pdf-parse");
 const { requireAdmin } = require("./auth");
+const {
+  parseJsonContent,
+  validateAndNormalizeQuestions,
+} = require("../utils/normalizeQuestions");
 
 // Setup file upload destination
 const storage = multer.diskStorage({
@@ -67,14 +71,22 @@ router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
       const fileExt = path.extname(req.file.originalname).toLowerCase();
 
       if (fileExt === ".json") {
-        // Read uploaded JSON file and parse it
+        // Read uploaded JSON file, parse, and normalize to canonical question format
         const fileContent = await fs.readFile(req.file.path, "utf-8");
+        let parsedJson;
         try {
-          const parsedJson = JSON.parse(fileContent);
-          jsonString = JSON.stringify(parsedJson);
+          parsedJson = parseJsonContent(fileContent);
         } catch (parseErr) {
+          await fs.unlink(req.file.path).catch(() => {});
           return res.status(400).json({ error: "Invalid JSON file content." });
         }
+
+        const validation = validateAndNormalizeQuestions(parsedJson);
+        if (!validation.valid) {
+          await fs.unlink(req.file.path).catch(() => {});
+          return res.status(400).json({ error: validation.error });
+        }
+        jsonString = JSON.stringify(validation.questions);
       } else if (fileExt === ".pdf") {
         // Ensure file is completely written before parsing
         await new Promise(resolve => setTimeout(resolve, 100));

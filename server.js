@@ -10,6 +10,7 @@ const uploadTestRoutes = require("./routes/uploadTest");
 const examRoutes = require("./routes/exam");
 const Exam = require("./models/Test");
 const StudentResponse = require("./models/StudentResponse");
+const { normalizeQuestions } = require("./utils/normalizeQuestions");
 
 // Validate JWT_SECRET configuration on startup
 getJwtSecret();
@@ -40,16 +41,7 @@ async function ensureDbConnected() {
 }
 
 function parseExamQuestions(rawJson) {
-  if (Array.isArray(rawJson)) return rawJson;
-  if (typeof rawJson === "string") {
-    try {
-      const parsed = JSON.parse(rawJson);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
+  return normalizeQuestions(rawJson);
 }
 
 function sanitizeQuestionsForStudent(questions) {
@@ -66,9 +58,11 @@ function sanitizeQuestionsForStudent(questions) {
 function scoreExamSubmission(questions, userAnswers) {
   let correctAnswers = 0;
   for (let i = 0; i < questions.length; i++) {
-    const expected = [...(questions[i]?.correct || [])].map(String).sort();
+    const expected = [
+      ...new Set((questions[i]?.correct || []).map((v) => String(v).trim().toLowerCase())),
+    ].sort();
     const given = Array.isArray(userAnswers?.[i])
-      ? [...userAnswers[i]].map(String).sort()
+      ? [...new Set(userAnswers[i].map((v) => String(v).trim().toLowerCase()))].sort()
       : [];
     if (expected.length > 0 && JSON.stringify(expected) === JSON.stringify(given)) {
       correctAnswers++;
@@ -300,5 +294,6 @@ if (!process.env.VERCEL && require.main === module) {
 }
 
 module.exports = app;
+module.exports.parseExamQuestions = parseExamQuestions;
 module.exports.sanitizeQuestionsForStudent = sanitizeQuestionsForStudent;
 module.exports.scoreExamSubmission = scoreExamSubmission;

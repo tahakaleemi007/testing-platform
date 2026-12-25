@@ -1,0 +1,116 @@
+{
+    "title": "India Current Affairs Quiz 2026",
+    "total_questions": 10,
+    "questions": [
+        {
+            "id": 1,
+            "question": "Which organisation is India's national space agency?",
+            "options": {
+                "A": "DRDO",
+                "B": "ISRO",
+                "C": "CSIR",
+                "D": "BARC"
+            },
+            "correct_answer": "B"
+        },
+        {
+            "id": 2,
+            "question": "Who is the Governor of the Reserve Bank of India as of December 2026?",
+            "options": {
+                "A": "Sanjay Malhotra",
+                "B": "Nirmala Sitharaman",
+                "C": "Shaktikanta Das",
+                "D": "T. Rabi Sankar"
+            },
+            "correct_answer": "A"
+        },
+        {
+            "id": 3,
+            "question": "Which Indian state launched the Devyaan electric hydrofoil passenger vessel?",
+            "options": {
+                "A": "Goa",
+                "B": "Kerala",
+                "C": "Maharashtra",
+                "D": "Tamil Nadu"
+            },
+            "correct_answer": "C"
+        },
+        {
+            "id": 4,
+            "question": "Which country won the Adelaide Test against Australia in December 2026?",
+            "options": {
+                "A": "South Africa",
+                "B": "England",
+                "C": "Pakistan",
+                "D": "New Zealand"
+            },
+            "correct_answer": "D"
+        },
+        {
+            "id": 5,
+            "question": "Which of the following are associated with India's space programme?",
+            "options": {
+                "A": "Gaganyaan",
+                "B": "NavIC",
+                "C": "Chandrayaan",
+                "D": "All of the above"
+            },
+            "correct_answer": "D"
+        },
+        {
+            "id": 6,
+            "question": "On 16 December 2026, India and which organisation signed a Free Trade Agreement?",
+            "options": {
+                "A": "ASEAN",
+                "B": "European Union",
+                "C": "African Union",
+                "D": "SAARC"
+            },
+            "correct_answer": "B"
+        },
+        {
+            "id": 7,
+            "question": "Which public-sector enterprise received Maharatna status in December 2026?",
+            "options": {
+                "A": "IRCTC",
+                "B": "IRFC",
+                "C": "RITES",
+                "D": "CONCOR"
+            },
+            "correct_answer": "B"
+        },
+        {
+            "id": 8,
+            "question": "In which year was the India-Bangladesh Ganga Water Treaty originally signed?",
+            "options": {
+                "A": "1991",
+                "B": "1994",
+                "C": "1996",
+                "D": "2000"
+            },
+            "correct_answer": "C"
+        },
+        {
+            "id": 9,
+            "question": "Which city hosted the opening of the Khelo India Youth Games 2026?",
+            "options": {
+                "A": "Hyderabad",
+                "B": "Bhopal",
+                "C": "Jaipur",
+                "D": "Bengaluru"
+            },
+            "correct_answer": "A"
+        },
+        {
+            "id": 10,
+            "question": "Who was appointed Caretaker Secretary-General of the United Nations in December 2026?",
+            "options": {
+                "A": "Amina J. Mohammed",
+                "B": "Ngozi Okonjo-Iweala",
+                "C": "Catherine Pollard",
+                "D": "Kristalina Georgieva"
+            },
+            "correct_answer": "C"
+        }
+    ]
+}

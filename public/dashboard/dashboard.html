@@ -63,7 +63,12 @@
       function countQuestions(jsonVal) {
         try {
           const parsed = typeof jsonVal === "string" ? JSON.parse(jsonVal) : jsonVal;
-          return Array.isArray(parsed) ? parsed.length : 0;
+          if (Array.isArray(parsed)) return parsed.length;
+          if (parsed && typeof parsed === "object") {
+            const list = parsed.questions || parsed.data || parsed.items || parsed.quiz;
+            return Array.isArray(list) ? list.length : 0;
+          }
+          return 0;
         } catch {
           return 0;
         }
