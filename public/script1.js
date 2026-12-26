@@ -12,6 +12,10 @@ let keyBlock = false;
 let timerInterval = null;
 let userAnswers = [];
 let index = 0;
+let activeAttemptId = null;
+let activeAttemptToken = null;
+let antiCheatInitialized = false;
+let progressSyncTimer = null;
 
 const warningSound = new Audio(
   "https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg"
@@ -25,6 +29,83 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function getAttemptStorageKey(examName) {
+  return `gdg_active_attempt_${String(examName || "").trim().toLowerCase()}`;
+}
+
+function getDraftStorageKey(attemptId) {
+  return `gdg_draft_answers_${attemptId}`;
+}
+
+function saveLocalAttemptSession(examName, attemptId, attemptToken) {
+  try {
+    localStorage.setItem(
+      getAttemptStorageKey(examName),
+      JSON.stringify({ attemptId, attemptToken, examName })
+    );
+  } catch {}
+}
+
+function loadLocalAttemptSession(examName) {
+  try {
+    const raw = localStorage.getItem(getAttemptStorageKey(examName));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalDraftAnswers() {
+  if (!activeAttemptId) return;
+  try {
+    localStorage.setItem(
+      getDraftStorageKey(activeAttemptId),
+      JSON.stringify({ answers: userAnswers, currentQuestionIndex: index })
+    );
+  } catch {}
+}
+
+function loadLocalDraftAnswers(attemptId) {
+  try {
+    const raw = localStorage.getItem(getDraftStorageKey(attemptId));
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalAttemptState(examName, attemptId) {
+  try {
+    if (examName) localStorage.removeItem(getAttemptStorageKey(examName));
+    if (attemptId) localStorage.removeItem(getDraftStorageKey(attemptId));
+  } catch {}
+}
+
+async function syncProgressToServer({ keepalive = false } = {}) {
+  if (!activeAttemptId || !activeAttemptToken || isSubmitting) return;
+  try {
+    await fetch(`/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      keepalive,
+      body: JSON.stringify({
+        attemptToken: activeAttemptToken,
+        answers: userAnswers,
+        currentQuestionIndex: index,
+        cheatCount,
+      }),
+    });
+  } catch {}
+}
+
+function scheduleProgressSync() {
+  saveLocalDraftAnswers();
+  if (progressSyncTimer) clearTimeout(progressSyncTimer);
+  progressSyncTimer = setTimeout(() => {
+    syncProgressToServer();
+  }, 200);
+}
+
 function showSetupError(msg) {
   const box = document.getElementById("setup-alert");
   if (!box) return alert(msg);
@@ -35,6 +116,110 @@ function showSetupError(msg) {
 function clearSetupError() {
   const box = document.getElementById("setup-alert");
   if (box) box.className = "alert";
+}
+
+function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSeconds } = {}) {
+  keyBlock = true;
+  document.getElementById("setup-container").style.display = "none";
+  document.getElementById("quiz-topbar").style.display = "none";
+  document.getElementById("quiz-section").style.display = "block";
+  document.getElementById("quiz-title").textContent = exam.name;
+
+  updateCheatCounter();
+  showQuestion();
+  setupAntiCheat();
+  requestFullscreen().catch(() => {});
+
+  const timerLabel = document.getElementById("timer-label");
+  if (perQuestionDuration) {
+    timerLabel.textContent = "Question Time Left";
+    const remainingForQ = Math.max(
+      1,
+      perQuestionDuration - (Number(activeQuestionElapsedSeconds) || 0)
+    );
+    perQuestionTimer(remainingForQ);
+  } else if (testDuration) {
+    timerLabel.textContent = "Total Time Left";
+    const initialSeconds =
+      typeof remainingOverallSeconds === "number"
+        ? remainingOverallSeconds
+        : testDuration * 60;
+    overallTimer(initialSeconds);
+  } else {
+    timerLabel.textContent = "Timer";
+    document.getElementById("timer-text").textContent = "Untimed";
+  }
+}
+
+async function tryResumeExistingAttempt() {
+  if (!exam || !questions.length) return false;
+  const savedSession = loadLocalAttemptSession(exam.name);
+  if (!savedSession || !savedSession.attemptId || !savedSession.attemptToken) {
+    return false;
+  }
+
+  try {
+    const res = await fetch("/api/attempts/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        attemptId: savedSession.attemptId,
+        attemptToken: savedSession.attemptToken,
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.valid) {
+      clearLocalAttemptState(exam.name, savedSession.attemptId);
+      return false;
+    }
+
+    activeAttemptId = savedSession.attemptId;
+    activeAttemptToken = savedSession.attemptToken;
+
+    if (data.candidate) {
+      document.getElementById("name").value = data.candidate.name || "";
+      document.getElementById("branch").value = data.candidate.branch || "";
+      document.getElementById("email").value = data.candidate.email || "";
+      if (data.candidate.year) document.getElementById("year").value = String(data.candidate.year);
+      const cidEl = document.getElementById("candidate-id");
+      if (cidEl) cidEl.value = data.candidate.candidateId || "";
+    }
+
+    const serverAnswers = Array.isArray(data.answers) ? data.answers : [];
+    const localDraft = loadLocalDraftAnswers(activeAttemptId);
+    userAnswers = questions.map((_, i) => {
+      const serverChoice = Array.isArray(serverAnswers[i]) ? serverAnswers[i] : [];
+      const localChoice =
+        localDraft && Array.isArray(localDraft.answers?.[i]) ? localDraft.answers[i] : [];
+      return serverChoice.length > 0 ? serverChoice : localChoice;
+    });
+
+    const candidateIndex =
+      typeof localDraft?.currentQuestionIndex === "number"
+        ? localDraft.currentQuestionIndex
+        : data.currentQuestionIndex;
+    index =
+      Number.isInteger(candidateIndex) && candidateIndex >= 0 && candidateIndex < questions.length
+        ? candidateIndex
+        : 0;
+
+    cheatCount = typeof data.cheatCount === "number" ? data.cheatCount : 0;
+
+    if (data.expired) {
+      await submitAnswers("Time expired");
+      return true;
+    }
+
+    startActiveQuizUI({
+      remainingOverallSeconds: data.remainingOverallSeconds,
+      activeQuestionElapsedSeconds: data.activeQuestionElapsedSeconds,
+    });
+    syncProgressToServer();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function preloadExamMetadata() {
@@ -104,6 +289,8 @@ async function preloadExamMetadata() {
       rulesEl.textContent = data.Rules;
       rulesEl.style.display = "block";
     }
+
+    await tryResumeExistingAttempt();
   } catch (err) {
     titleEl.textContent = "Unable to Load Quiz";
     descEl.textContent = "";
@@ -158,6 +345,7 @@ function showQuestion() {
         card.classList.toggle("selected", inp.checked);
       });
       getUserAnswer();
+      scheduleProgressSync();
     });
   });
 
@@ -209,11 +397,19 @@ function updateTimerDisplay(seconds) {
   }
 }
 
-function overallTimer() {
+function overallTimer(initialSeconds) {
   if (!testDuration || isNaN(testDuration)) return;
-  timeLeft = testDuration * 60;
+  timeLeft =
+    typeof initialSeconds === "number" && !isNaN(initialSeconds)
+      ? Math.max(0, initialSeconds)
+      : testDuration * 60;
   updateTimerDisplay(timeLeft);
   clearInterval(timerInterval);
+
+  if (timeLeft <= 0) {
+    submitAnswers("Time expired");
+    return;
+  }
 
   timerInterval = setInterval(() => {
     timeLeft--;
@@ -225,9 +421,12 @@ function overallTimer() {
   }, 1000);
 }
 
-function perQuestionTimer() {
+function perQuestionTimer(initialSeconds) {
   if (!perQuestionDuration || isNaN(perQuestionDuration)) return;
-  timeLeft = perQuestionDuration;
+  timeLeft =
+    typeof initialSeconds === "number" && !isNaN(initialSeconds)
+      ? Math.max(1, initialSeconds)
+      : perQuestionDuration;
   updateTimerDisplay(timeLeft);
   clearInterval(timerInterval);
 
@@ -245,8 +444,10 @@ function moveToNextQuestion() {
   getUserAnswer();
   if (index < questions.length - 1) {
     index++;
+    saveLocalDraftAnswers();
+    syncProgressToServer();
     showQuestion();
-    if (perQuestionDuration) perQuestionTimer();
+    if (perQuestionDuration) perQuestionTimer(perQuestionDuration);
   } else {
     submitAnswers("Completed");
   }
@@ -256,6 +457,8 @@ function moveToPrevQuestion() {
   if (perQuestionDuration || index <= 0) return;
   getUserAnswer();
   index--;
+  saveLocalDraftAnswers();
+  syncProgressToServer();
   showQuestion();
 }
 
@@ -264,16 +467,22 @@ async function submitAnswers(reason = "Manual submission") {
   isSubmitting = true;
   isLocked = true;
   clearInterval(timerInterval);
+  if (progressSyncTimer) clearTimeout(progressSyncTimer);
   getUserAnswer();
 
   const name = document.getElementById("name").value.trim();
+  const candidateIdEl = document.getElementById("candidate-id");
+  const candidateId = candidateIdEl ? candidateIdEl.value.trim() : "";
   const branch = document.getElementById("branch").value.trim();
   const year = parseInt(document.getElementById("year").value, 10);
   const email = document.getElementById("email").value.trim();
   const uniqueCode = document.getElementById("unique-code").value.trim();
 
   const payload = {
+    attemptId: activeAttemptId,
+    attemptToken: activeAttemptToken,
     name,
+    candidateId,
     branch,
     year,
     email,
@@ -281,10 +490,12 @@ async function submitAnswers(reason = "Manual submission") {
     answers: userAnswers,
     cheatCount,
     examName: exam?.name || localStorage.getItem("name") || "Unknown Exam",
+    reason,
   };
 
   try {
-    const res = await fetch("/submit", {
+    const endpoint = activeAttemptId && activeAttemptToken ? "/api/attempts/submit" : "/submit";
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -295,6 +506,7 @@ async function submitAnswers(reason = "Manual submission") {
       throw new Error(data.error || "Submission failed");
     }
 
+    clearLocalAttemptState(payload.examName, activeAttemptId);
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
@@ -302,6 +514,9 @@ async function submitAnswers(reason = "Manual submission") {
         score: data.score ?? 0,
         correctAnswers: data.correctAnswers ?? 0,
         totalQuestions: data.totalQuestions ?? questions.length,
+        marksScored: data.marksScored ?? data.correctAnswers ?? 0,
+        totalMarks: data.totalMarks ?? data.totalQuestions ?? questions.length,
+        totalTimeSeconds: data.totalTimeSeconds ?? 0,
         reason,
       })
     );
@@ -353,6 +568,7 @@ function recordViolation(reason) {
   updateCheatCounter();
   showCheatWarning();
   reportCheating(reason);
+  syncProgressToServer();
 
   if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
     submitAnswers(`Auto-submitted (${reason})`);
@@ -368,6 +584,9 @@ function requestFullscreen() {
 }
 
 function setupAntiCheat() {
+  if (antiCheatInitialized) return;
+  antiCheatInitialized = true;
+
   document.addEventListener("fullscreenchange", () => {
     const overlay = document.getElementById("fs-exit-overlay");
     if (!document.fullscreenElement && !isLocked && !isSubmitting) {
@@ -392,6 +611,11 @@ function setupAntiCheat() {
   window.addEventListener("copy", (e) => e.preventDefault());
   window.addEventListener("paste", (e) => e.preventDefault());
   window.addEventListener("contextmenu", (e) => e.preventDefault());
+  window.addEventListener("pagehide", () => {
+    getUserAnswer();
+    saveLocalDraftAnswers();
+    syncProgressToServer({ keepalive: true });
+  });
 
   document.addEventListener("keydown", (e) => {
     if (!keyBlock || isLocked) return;
@@ -421,6 +645,11 @@ document.addEventListener("DOMContentLoaded", () => {
       return showSetupError("Quiz data is not loaded.");
     }
 
+    const name = document.getElementById("name").value.trim();
+    const candidateIdEl = document.getElementById("candidate-id");
+    const candidateId = candidateIdEl ? candidateIdEl.value.trim() : "";
+    const branch = document.getElementById("branch").value.trim();
+    const year = parseInt(document.getElementById("year").value, 10);
     const email = document.getElementById("email").value.trim();
     const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailPattern.test(email)) {
@@ -432,41 +661,59 @@ document.addEventListener("DOMContentLoaded", () => {
       return showSetupError("Please enter the unique access code.");
     }
 
+    const startBtn = document.getElementById("start-btn");
+    startBtn.disabled = true;
+    startBtn.textContent = "Starting...";
+
     try {
-      const verifyRes = await fetch("/api/exam/verify-code", {
+      const startRes = await fetch("/api/attempts/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ examName: exam.name, uniqueCode: enteredCode }),
+        body: JSON.stringify({
+          name,
+          candidateId,
+          branch,
+          year,
+          email,
+          uniqueCode: enteredCode,
+          examName: exam.name,
+        }),
       });
-      const verifyData = await verifyRes.json();
-      if (!verifyRes.ok || !verifyData.valid) {
-        return showSetupError(verifyData.error || `Invalid unique access code for "${exam.name}".`);
+      const startData = await startRes.json();
+      if (!startRes.ok || !startData.attemptId || !startData.attemptToken) {
+        startBtn.disabled = false;
+        startBtn.textContent = "Start Assessment";
+        return showSetupError(
+          startData.error || `Invalid unique access code for "${exam.name}".`
+        );
       }
+
+      activeAttemptId = startData.attemptId;
+      activeAttemptToken = startData.attemptToken;
+      saveLocalAttemptSession(exam.name, activeAttemptId, activeAttemptToken);
+
+      userAnswers = Array.isArray(startData.answers) ? startData.answers : [];
+      index =
+        Number.isInteger(startData.currentQuestionIndex) &&
+        startData.currentQuestionIndex >= 0 &&
+        startData.currentQuestionIndex < questions.length
+          ? startData.currentQuestionIndex
+          : 0;
+      cheatCount = typeof startData.cheatCount === "number" ? startData.cheatCount : 0;
+
+      if (startData.expired) {
+        await submitAnswers("Time expired");
+        return;
+      }
+
+      startActiveQuizUI({
+        remainingOverallSeconds: startData.remainingOverallSeconds,
+        activeQuestionElapsedSeconds: startData.activeQuestionElapsedSeconds,
+      });
     } catch {
-      return showSetupError("Unable to verify access code. Please try again.");
-    }
-
-    keyBlock = true;
-    document.getElementById("setup-container").style.display = "none";
-    document.getElementById("quiz-topbar").style.display = "none";
-    document.getElementById("quiz-section").style.display = "block";
-    document.getElementById("quiz-title").textContent = exam.name;
-
-    updateCheatCounter();
-    showQuestion();
-    setupAntiCheat();
-    requestFullscreen().catch(() => {});
-
-    const timerLabel = document.getElementById("timer-label");
-    if (perQuestionDuration) {
-      timerLabel.textContent = "Question Time Left";
-      perQuestionTimer();
-    } else if (testDuration) {
-      timerLabel.textContent = "Total Time Left";
-      overallTimer();
-    } else {
-      timerLabel.textContent = "Timer";
-      document.getElementById("timer-text").textContent = "Untimed";
+      startBtn.disabled = false;
+      startBtn.textContent = "Start Assessment";
+      return showSetupError("Unable to start assessment. Please try again.");
     }
   });
 

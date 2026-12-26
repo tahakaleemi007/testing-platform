@@ -5,7 +5,7 @@
       "src": "server.js",
       "use": "@vercel/node",
       "config": {
-        "includeFiles": ["public/**", "models/**", "routes/**"]
+        "includeFiles": ["public/**", "models/**", "routes/**", "utils/**"]
       }
     }
   ],

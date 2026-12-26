@@ -8,8 +8,10 @@ const authRoutes = require("./routes/auth");
 const { requireAdmin, getJwtSecret } = require("./routes/auth");
 const uploadTestRoutes = require("./routes/uploadTest");
 const examRoutes = require("./routes/exam");
+const attemptRoutes = require("./routes/attempts");
+const resultsRoutes = require("./routes/results");
+const { finalizeAttemptSubmission } = require("./routes/attempts");
 const Exam = require("./models/Test");
-const StudentResponse = require("./models/StudentResponse");
 const { normalizeQuestions } = require("./utils/normalizeQuestions");
 
 // Validate JWT_SECRET configuration on startup
@@ -83,6 +85,8 @@ app.use(async (req, res, next) => {
 app.use("/api/uploadTest", uploadTestRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/exam", examRoutes);
+app.use("/api/attempts", attemptRoutes);
+app.use("/api/results", resultsRoutes);
 
 ensureDbConnected();
 
@@ -109,70 +113,7 @@ app.post("/api/exam/verify-code", async (req, res) => {
 });
 
 // Student: submit answers (scored server-side)
-app.post("/submit", async (req, res) => {
-  try {
-    const { name, branch, year, email, cheatCount, answers, examName, uniqueCode } = req.body || {};
-
-    if (!name || !branch || !year || !email || !uniqueCode || !examName) {
-      return res.status(400).json({ error: "Missing required fields." });
-    }
-
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (typeof email !== "string" || !emailRegex.test(email)) {
-      return res.status(400).json({ error: "Invalid email format." });
-    }
-
-    if (typeof year !== "number" || year < 1 || year > 4) {
-      return res.status(400).json({ error: "Year must be a number between 1 and 4." });
-    }
-
-    if (cheatCount !== undefined && (typeof cheatCount !== "number" || cheatCount < 0)) {
-      return res.status(400).json({ error: "Cheat count must be a non-negative number." });
-    }
-
-    const escapedName = String(examName).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const exam = await Exam.findOne({ name: { $regex: new RegExp(`^${escapedName}$`, "i") } });
-    if (!exam || !exam.isLive) {
-      return res.status(404).json({ error: "Live exam not found." });
-    }
-
-    if (exam.uniqueCode && String(uniqueCode).trim() !== exam.uniqueCode) {
-      return res.status(403).json({ error: "Invalid unique access code." });
-    }
-
-    const examQuestions = parseExamQuestions(exam.json);
-    const { correctAnswers, scorePercentage, totalQuestions } = scoreExamSubmission(
-      examQuestions,
-      answers
-    );
-
-    const studentResponse = new StudentResponse({
-      name: String(name).trim(),
-      branch: String(branch).trim(),
-      year,
-      email: email.trim(),
-      cheatCount: cheatCount || 0,
-      score: scorePercentage,
-      answers: Array.isArray(answers) ? answers : [],
-      examName: exam.name,
-    });
-
-    await studentResponse.save();
-
-    return res.status(200).json({
-      message: "Data submitted successfully.",
-      score: scorePercentage,
-      correctAnswers,
-      totalQuestions,
-    });
-  } catch (err) {
-    console.error("Submit error:", err.message);
-    if (err.code === 11000) {
-      return res.status(409).json({ error: "Student response already exists for this email." });
-    }
-    return res.status(500).json({ error: "Submission failed." });
-  }
-});
+app.post("/submit", finalizeAttemptSubmission);
 
 app.get("/", (req, res) => {
   res.sendFile(path.join(__dirname, "./public/page.html"));

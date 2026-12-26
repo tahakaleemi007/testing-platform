@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Test Results · GDG Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell-wide">
+      <header class="topbar">
+        <a class="brand" href="/page.html" style="text-decoration: none">
+          <div class="brand-mark">Q</div>
+          <span>GDG Quiz Studio</span>
+        </a>
+        <nav class="topbar-nav">
+          <span id="user-badge" class="badge badge-blue">@admin</span>
+          <a class="btn btn-secondary btn-sm" href="/dashboard/dashboard.html">Tests</a>
+          <a class="btn btn-primary btn-sm" href="/create-test.html">+ New Test</a>
+          <a class="btn btn-secondary btn-sm" href="/page.html">Home</a>
+          <button type="button" class="btn btn-danger btn-sm" id="logout-btn">Sign Out</button>
+        </nav>
+      </header>
+
+      <section class="card">
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 20px">
+          <div>
+            <h1 class="page-title" style="margin-bottom: 4px">Test Results</h1>
+            <p class="page-subtitle" style="margin: 0">
+              Inspect candidate attempts, filter performance metrics, and review question-by-question breakdowns.
+            </p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-btn">Refresh</button>
+        </div>
+
+        <div id="results-alert" class="alert"></div>
+
+        <!-- Summary KPI Cards -->
+        <div class="kpi-grid" id="summary-cards">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Attempts</div>
+            <div class="kpi-value" id="kpi-attempts">--</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Average Marks</div>
+            <div class="kpi-value" id="kpi-avg-marks">--</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Highest Marks</div>
+            <div class="kpi-value" id="kpi-high-marks">--</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Avg Time Taken</div>
+            <div class="kpi-value" id="kpi-avg-time">--</div>
+          </div>
+        </div>
+
+        <!-- Search, Filter & Sort Controls -->
+        <div class="filter-panel">
+          <div class="filter-grid">
+            <div>
+              <label class="field-label" for="filter-search">Search Candidate</label>
+              <input
+                class="input"
+                id="filter-search"
+                type="search"
+                placeholder="Name, email, or ID..."
+              />
+            </div>
+
+            <div>
+              <label class="field-label" for="filter-test">Test</label>
+              <select class="select" id="filter-test">
+                <option value="">All Tests</option>
+              </select>
+            </div>
+
+            <div>
+              <label class="field-label">Date Range</label>
+              <div class="filter-range">
+                <input class="input" id="filter-date-from" type="date" aria-label="From date" />
+                <input class="input" id="filter-date-to" type="date" aria-label="To date" />
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label">Marks Range</label>
+              <div class="filter-range">
+                <input class="input" id="filter-min-marks" type="number" min="0" placeholder="Min" aria-label="Minimum marks" />
+                <input class="input" id="filter-max-marks" type="number" min="0" placeholder="Max" aria-label="Maximum marks" />
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label">Time Taken (sec)</label>
+              <div class="filter-range">
+                <input class="input" id="filter-min-time" type="number" min="0" placeholder="Min s" aria-label="Minimum time seconds" />
+                <input class="input" id="filter-max-time" type="number" min="0" placeholder="Max s" aria-label="Maximum time seconds" />
+              </div>
+            </div>
+
+            <div>
+              <label class="field-label" for="filter-sort">Sort By</label>
+              <select class="select" id="filter-sort">
+                <option value="date:desc">Latest Submitted</option>
+                <option value="marks:desc">Marks (High to Low)</option>
+                <option value="marks:asc">Marks (Low to High)</option>
+                <option value="time:asc">Time Taken (Fastest)</option>
+                <option value="time:desc">Time Taken (Slowest)</option>
+              </select>
+            </div>
+
+            <div>
+              <label class="field-label" for="filter-limit">Rows Per Page</label>
+              <select class="select" id="filter-limit">
+                <option value="10" selected>10</option>
+                <option value="25">25</option>
+                <option value="50">50</option>
+              </select>
+            </div>
+
+            <div style="display: flex; gap: 8px">
+              <button type="button" class="btn btn-secondary btn-block" id="clear-filters-btn">
+                Clear Filters
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Attempts Table -->
+        <div id="results-loading" class="card-subtle" style="text-align: center; padding: 32px; color: var(--text-subtle)">
+          Loading test results...
+        </div>
+
+        <div id="results-empty" class="card-subtle" style="display: none; text-align: center; padding: 36px">
+          <p style="margin: 0 0 12px; color: var(--text-muted); font-weight: 500" id="empty-message">
+            No test attempts match the current filters.
+          </p>
+          <button type="button" class="btn btn-secondary btn-sm" id="empty-clear-btn">Clear Filters</button>
+        </div>
+
+        <div id="results-table-wrap" class="table-wrap" style="display: none">
+          <table class="results-table">
+            <thead>
+              <tr>
+                <th>Candidate</th>
+                <th>Test</th>
+                <th>Date</th>
+                <th>Marks</th>
+                <th>Percentage</th>
+                <th>Correct</th>
+                <th>Wrong</th>
+                <th>Skipped</th>
+                <th>Time Taken</th>
+              </tr>
+            </thead>
+            <tbody id="results-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="pagination-bar" class="pagination-bar" style="display: none">
+          <div id="pagination-info" style="font-size: 0.88rem; color: var(--text-muted)"></div>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-secondary btn-sm" id="prev-page-btn">&larr; Previous</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="next-page-btn">Next &rarr;</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Attempt Detail Modal -->
+    <div id="detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-panel">
+        <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 16px">
+          <div>
+            <span id="modal-test-badge" class="badge badge-blue" style="margin-bottom: 8px">Test</span>
+            <h2 id="modal-title" style="margin: 0 0 4px; font-size: 1.35rem">Attempt Details</h2>
+            <p id="modal-subtitle" style="margin: 0; color: var(--text-muted); font-size: 0.9rem"></p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="close-modal-btn">Close</button>
+        </div>
+
+        <div id="modal-body"></div>
+      </div>
+    </div>
+
+    <script type="module" src="/dashboard/results.js"></script>
+  </body>
+</html>

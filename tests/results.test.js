@@ -1,0 +1,404 @@
+const { describe, it, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const jwt = require("jsonwebtoken");
+
+process.env.JWT_SECRET =
+  process.env.JWT_SECRET && process.env.JWT_SECRET.length >= 32
+    ? process.env.JWT_SECRET
+    : "test_jwt_secret_must_be_at_least_32_characters_long_12345";
+
+const app = require("../server");
+const { getJwtSecret } = require("../routes/auth");
+const { gradeAttempt } = require("../utils/attemptScoring");
+const { normalizeAttemptRecord, queryAttempts } = require("../utils/resultsQuery");
+const Exam = require("../models/Test");
+const AttemptSession = require("../models/AttemptSession");
+const StudentResponse = require("../models/StudentResponse");
+
+let server;
+let baseUrl;
+
+function requestJson(method, endpoint, { headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const reqHeaders = { ...headers };
+    let payload = null;
+    if (body !== undefined) {
+      payload = JSON.stringify(body);
+      reqHeaders["Content-Type"] = "application/json";
+      reqHeaders["Content-Length"] = Buffer.byteLength(payload);
+    }
+    const url = new URL(endpoint, baseUrl);
+    const req = http.request(url, { method, headers: reqHeaders }, (res) => {
+      let data = "";
+      res.on("data", (c) => (data += c));
+      res.on("end", () => {
+        let json = null;
+        try {
+          json = JSON.parse(data);
+        } catch {}
+        resolve({ status: res.statusCode, text: data, json });
+      });
+    });
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function makeAdminToken() {
+  return jwt.sign({ id: "admin-1", username: "admin", role: "admin" }, getJwtSecret(), {
+    expiresIn: "8h",
+  });
+}
+
+describe("Test results module, server-side attempt tracking, and admin dashboard APIs", () => {
+  const origExamFindOne = Exam.findOne;
+  const origExamFindById = Exam.findById;
+  const origExamFind = Exam.find;
+  const origSessionFindOne = AttemptSession.findOne;
+  const origSessionFindById = AttemptSession.findById;
+  const origSessionSave = AttemptSession.prototype.save;
+  const origRespFind = StudentResponse.find;
+  const origRespFindById = StudentResponse.findById;
+  const origRespSave = StudentResponse.prototype.save;
+
+  const sampleQuestions = [
+    { question: "Q1?", a: "One", b: "Two", c: "Three", d: "Four", correct: ["b"] },
+    { question: "Q2?", a: "Red", b: "Blue", c: "Green", d: "Yellow", correct: ["a", "c"] },
+    { question: "Q3?", a: "Cat", b: "Dog", c: "Bird", d: "Fish", correct: ["d"] },
+  ];
+
+  const sampleExam = {
+    _id: "507f1f77bcf86cd799439011",
+    username: "admin",
+    name: "Sample Science Quiz",
+    overallDuration: 15,
+    uniqueCode: "SCI2026",
+    isLive: true,
+    json: JSON.stringify(sampleQuestions),
+  };
+
+  let sessionsStore;
+  let responsesStore;
+
+  before(async () => {
+    await new Promise((resolve) => {
+      server = app.listen(0, "127.0.0.1", () => {
+        const addr = server.address();
+        baseUrl = `http://127.0.0.1:${addr.port}`;
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    Exam.findOne = origExamFindOne;
+    Exam.findById = origExamFindById;
+    Exam.find = origExamFind;
+    AttemptSession.findOne = origSessionFindOne;
+    AttemptSession.findById = origSessionFindById;
+    AttemptSession.prototype.save = origSessionSave;
+    StudentResponse.find = origRespFind;
+    StudentResponse.findById = origRespFindById;
+    StudentResponse.prototype.save = origRespSave;
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  beforeEach(() => {
+    sessionsStore = new Map();
+    responsesStore = new Map();
+
+    Exam.findOne = async () => sampleExam;
+    Exam.findById = async (id) => (String(id) === sampleExam._id ? sampleExam : null);
+    Exam.find = async () => [sampleExam];
+
+    AttemptSession.findOne = async () => null;
+    AttemptSession.findById = async (id) => sessionsStore.get(String(id)) || null;
+    AttemptSession.prototype.save = async function () {
+      if (!this._id) this._id = `sess-${sessionsStore.size + 1}`;
+      const record = this;
+      sessionsStore.set(String(this._id), record);
+      return record;
+    };
+
+    StudentResponse.find = async () => Array.from(responsesStore.values());
+    StudentResponse.findById = async (id) => responsesStore.get(String(id)) || null;
+    StudentResponse.prototype.save = async function () {
+      if (!this._id) this._id = `resp-${responsesStore.size + 1}`;
+      const record = this;
+      responsesStore.set(String(this._id), record);
+      return record;
+    };
+  });
+
+  it("blocks unauthenticated and non-admin requests to /api/results endpoints", async () => {
+    const r1 = await requestJson("GET", "/api/results");
+    assert.equal(r1.status, 401);
+
+    const r2 = await requestJson("GET", "/api/results/resp-1");
+    assert.equal(r2.status, 401);
+
+    const studentToken = jwt.sign({ id: "u1", username: "student", role: "student" }, getJwtSecret(), {
+      expiresIn: "1h",
+    });
+    const r3 = await requestJson("GET", "/api/results", {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    assert.equal(r3.status, 401);
+  });
+
+  it("tracks attempt start, progress saving, refresh resume, and server-side grading/timing", async () => {
+    // 1. Start attempt
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Asha Verma",
+        candidateId: "24BCS101",
+        branch: "CSE",
+        year: 2,
+        email: "asha@example.com",
+        uniqueCode: "SCI2026",
+        examName: "Sample Science Quiz",
+      },
+    });
+
+    assert.equal(startRes.status, 201);
+    assert.ok(startRes.json.attemptId);
+    assert.ok(startRes.json.attemptToken);
+    assert.equal(startRes.text.includes('"correct"'), false);
+
+    const { attemptId, attemptToken } = startRes.json;
+
+    // Backdate startedAt & activeQuestionEnteredAt in store to verify server-side timing
+    const storedSess = sessionsStore.get(String(attemptId));
+    storedSess.startedAt = new Date(Date.now() - 45_000);
+    storedSess.activeQuestionEnteredAt = new Date(Date.now() - 12_000);
+
+    // 2. Save progress (answer Q0 correctly, move to Q1)
+    const progRes = await requestJson("PATCH", `/api/attempts/${attemptId}/progress`, {
+      body: {
+        attemptToken,
+        answers: [["b"], [], []],
+        currentQuestionIndex: 1,
+        cheatCount: 1,
+      },
+    });
+    assert.equal(progRes.status, 200);
+    assert.equal(progRes.json.saved, true);
+    assert.equal(progRes.json.currentQuestionIndex, 1);
+    assert.ok(storedSess.questionTimeMs[0] >= 11_000);
+
+    // Reject invalid token on progress
+    const badProg = await requestJson("PATCH", `/api/attempts/${attemptId}/progress`, {
+      body: { attemptToken: "wrong-token", answers: [["a"]], currentQuestionIndex: 0 },
+    });
+    assert.equal(badProg.status, 404);
+
+    // 3. Resume after simulated browser refresh
+    const resumeRes = await requestJson("POST", "/api/attempts/resume", {
+      body: { attemptId, attemptToken },
+    });
+    assert.equal(resumeRes.status, 200);
+    assert.equal(resumeRes.json.valid, true);
+    assert.equal(resumeRes.json.currentQuestionIndex, 1);
+    assert.deepEqual(resumeRes.json.answers[0], ["b"]);
+    assert.equal(resumeRes.json.cheatCount, 1);
+    assert.equal(resumeRes.json.candidate.candidateId, "24BCS101");
+    assert.equal(resumeRes.text.includes('"correct"'), false);
+
+    // Simulate time spent on Q1 before submit (Q1 wrong, Q2 skipped)
+    storedSess.activeQuestionEnteredAt = new Date(Date.now() - 8_000);
+
+    // 4. Submit attempt (even if client sends tampered score/time, server ignores it)
+    const submitRes = await requestJson("POST", "/api/attempts/submit", {
+      body: {
+        attemptId,
+        attemptToken,
+        answers: [["b"], ["b"], []],
+        cheatCount: 0, // attempt to lower cheatCount should be ignored
+        score: 999,
+        totalTimeSeconds: 1,
+      },
+    });
+
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.json.marksScored, 1);
+    assert.equal(submitRes.json.totalMarks, 3);
+    assert.equal(submitRes.json.percentage, 33);
+    assert.ok(submitRes.json.totalTimeSeconds >= 44);
+
+    // Idempotent re-submit does not duplicate StudentResponse
+    const dupSubmit = await requestJson("POST", "/api/attempts/submit", {
+      body: { attemptId, attemptToken },
+    });
+    assert.equal(dupSubmit.status, 200);
+    assert.equal(responsesStore.size, 1);
+
+    // 5. Inspect via admin detail endpoint
+    const adminToken = makeAdminToken();
+    const savedResp = Array.from(responsesStore.values())[0];
+    const detailRes = await requestJson("GET", `/api/results/${savedResp._id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(detailRes.status, 200);
+    const attempt = detailRes.json.attempt;
+    assert.equal(attempt.name, "Asha Verma");
+    assert.equal(attempt.candidateId, "24BCS101");
+    assert.equal(attempt.cheatCount, 1); // monotonic, not lowered to 0
+    assert.equal(attempt.totalQuestions, 3);
+    assert.equal(attempt.attemptedCount, 2);
+    assert.equal(attempt.correctCount, 1);
+    assert.equal(attempt.wrongCount, 1);
+    assert.equal(attempt.skippedCount, 1);
+    assert.equal(attempt.marksScored, 1);
+    assert.equal(attempt.totalMarks, 3);
+    assert.equal(attempt.percentage, 33);
+    assert.equal(attempt.questionBreakdown.length, 3);
+    assert.equal(attempt.questionBreakdown[0].status, "correct");
+    assert.ok(attempt.questionBreakdown[0].timeSpentSeconds >= 11);
+    assert.equal(attempt.questionBreakdown[1].status, "wrong");
+    assert.ok(attempt.questionBreakdown[1].timeSpentSeconds >= 8);
+    assert.equal(attempt.questionBreakdown[2].status, "skipped");
+    assert.deepEqual(attempt.questionBreakdown[2].correctAnswer, ["d"]);
+  });
+
+  it("supports admin summary, search, filters, sorting, pagination, and legacy record reconstruction", async () => {
+    const adminToken = makeAdminToken();
+
+    // Seed 3 diverse attempts (including 1 legacy record without questionBreakdown)
+    responsesStore.set("r1", {
+      _id: "r1",
+      name: "Alice Johnson",
+      candidateId: "ID-101",
+      email: "alice@example.com",
+      branch: "CSE",
+      year: 3,
+      examName: "Sample Science Quiz",
+      attemptDate: new Date("2026-12-20T10:00:00.000Z"),
+      startedAt: new Date("2026-12-20T10:00:00.000Z"),
+      submittedAt: new Date("2026-12-20T10:05:00.000Z"),
+      totalTimeSeconds: 300,
+      totalQuestions: 3,
+      attemptedCount: 3,
+      correctCount: 3,
+      wrongCount: 0,
+      skippedCount: 0,
+      marksScored: 3,
+      totalMarks: 3,
+      percentage: 100,
+      score: 100,
+      questionBreakdown: gradeAttempt({
+        questions: sampleQuestions,
+        answers: [["b"], ["a", "c"], ["d"]],
+        questionTimeMs: [100000, 100000, 100000],
+      }).questionBreakdown,
+    });
+
+    responsesStore.set("r2", {
+      _id: "r2",
+      name: "Bob Patel",
+      candidateId: "ID-202",
+      email: "bob@example.com",
+      branch: "IT",
+      year: 2,
+      examName: "Math Quiz",
+      attemptDate: new Date("2026-12-22T12:00:00.000Z"),
+      startedAt: new Date("2026-12-22T12:00:00.000Z"),
+      submittedAt: new Date("2026-12-22T12:02:00.000Z"),
+      totalTimeSeconds: 120,
+      totalQuestions: 3,
+      attemptedCount: 2,
+      correctCount: 1,
+      wrongCount: 1,
+      skippedCount: 1,
+      marksScored: 1,
+      totalMarks: 3,
+      percentage: 33,
+      score: 33,
+      questionBreakdown: gradeAttempt({
+        questions: sampleQuestions,
+        answers: [["b"], ["a"], []],
+        questionTimeMs: [60000, 60000, 0],
+      }).questionBreakdown,
+    });
+
+    // Legacy record (only answers & score, no questionBreakdown)
+    responsesStore.set("r3", {
+      _id: "r3",
+      name: "Charlie Rao",
+      email: "charlie@example.com",
+      branch: "ECE",
+      year: 4,
+      examName: "Sample Science Quiz",
+      createdAt: new Date("2026-12-24T09:00:00.000Z"),
+      totalTimeSeconds: 180,
+      score: 67,
+      answers: [["b"], ["a", "c"], ["a"]],
+    });
+
+    // 1. All results + summary
+    const allRes = await requestJson("GET", "/api/results?limit=2&page=1&sortBy=marks&sortOrder=desc", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json.summary.totalAttempts, 3);
+    assert.equal(allRes.json.summary.highestMarks, 3);
+    assert.equal(allRes.json.summary.averageMarks, 2); // (3 + 1 + 2) / 3 = 2
+    assert.equal(allRes.json.summary.averageTimeSeconds, 200); // (300 + 120 + 180) / 3 = 200
+    assert.equal(allRes.json.pagination.totalPages, 2);
+    assert.equal(allRes.json.attempts.length, 2);
+    assert.equal(allRes.json.attempts[0].name, "Alice Johnson");
+    assert.equal(allRes.json.attempts[1].name, "Charlie Rao");
+
+    // 2. Search by candidateId
+    const idSearch = await requestJson("GET", "/api/results?search=ID-202", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(idSearch.json.attempts.length, 1);
+    assert.equal(idSearch.json.attempts[0].name, "Bob Patel");
+
+    // 3. Filter by test + date range + marks range + time range + sort time asc
+    const filtered = await requestJson(
+      "GET",
+      "/api/results?test=Sample%20Science%20Quiz&dateFrom=2026-12-21&minMarks=2&maxTime=250&sortBy=time&sortOrder=asc",
+      { headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(filtered.status, 200);
+    assert.equal(filtered.json.attempts.length, 1);
+    assert.equal(filtered.json.attempts[0].name, "Charlie Rao");
+
+    // 4. Legacy detail reconstruction
+    const legacyDetail = await requestJson("GET", "/api/results/r3", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(legacyDetail.status, 200);
+    assert.equal(legacyDetail.json.attempt.questionBreakdown.length, 3);
+    assert.equal(legacyDetail.json.attempt.correctCount, 2);
+    assert.equal(legacyDetail.json.attempt.wrongCount, 1);
+  });
+
+  it("handles empty results gracefully in queryAttempts", () => {
+    const res = queryAttempts([], { search: "nobody" });
+    assert.deepEqual(res.summary, {
+      totalAttempts: 0,
+      averageMarks: 0,
+      highestMarks: 0,
+      averageTimeSeconds: 0,
+    });
+    assert.equal(res.attempts.length, 0);
+    assert.equal(res.pagination.totalCount, 0);
+    assert.equal(res.pagination.totalPages, 1);
+
+    const normalized = normalizeAttemptRecord({
+      _id: "x",
+      name: "Deleted Exam User",
+      email: "x@example.com",
+      examName: "Deleted Exam",
+      score: 50,
+      answers: [["a"], []],
+    });
+    assert.equal(normalized.totalQuestions, 2);
+    assert.equal(normalized.attemptedCount, 1);
+    assert.equal(normalized.skippedCount, 1);
+  });
+});

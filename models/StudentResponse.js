@@ -1,42 +1,140 @@
 const mongoose = require("mongoose");
 
-const studentResponseSchema = new mongoose.Schema({
-  name: {
-    type: String,
-    required: true,
+const questionBreakdownSchema = new mongoose.Schema(
+  {
+    questionIndex: { type: Number, required: true },
+    question: { type: String, required: true },
+    options: {
+      a: { type: String },
+      b: { type: String },
+      c: { type: String },
+      d: { type: String },
+    },
+    selectedAnswer: { type: [String], default: [] },
+    correctAnswer: { type: [String], default: [] },
+    status: {
+      type: String,
+      enum: ["correct", "wrong", "skipped"],
+      required: true,
+    },
+    marksAwarded: { type: Number, default: 0 },
+    maxMarks: { type: Number, default: 1 },
+    timeSpentSeconds: { type: Number, default: 0 },
   },
-  branch: {
-    type: String,
-    required: true,
+  { _id: false }
+);
+
+const studentResponseSchema = new mongoose.Schema(
+  {
+    name: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    candidateId: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    branch: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    year: {
+      type: Number,
+      required: true,
+    },
+    email: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    cheatCount: {
+      type: Number,
+      default: 0,
+    },
+    score: {
+      type: Number,
+      required: true,
+      default: 0,
+    },
+    answers: {
+      type: Array,
+      default: [],
+    },
+    examId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Exam",
+    },
+    examName: {
+      type: String,
+      required: true,
+      trim: true,
+    },
+    attemptDate: {
+      type: Date,
+    },
+    startedAt: {
+      type: Date,
+    },
+    submittedAt: {
+      type: Date,
+    },
+    totalTimeSeconds: {
+      type: Number,
+      default: 0,
+    },
+    totalQuestions: {
+      type: Number,
+      default: 0,
+    },
+    attemptedCount: {
+      type: Number,
+      default: 0,
+    },
+    correctCount: {
+      type: Number,
+      default: 0,
+    },
+    wrongCount: {
+      type: Number,
+      default: 0,
+    },
+    skippedCount: {
+      type: Number,
+      default: 0,
+    },
+    marksScored: {
+      type: Number,
+      default: 0,
+    },
+    totalMarks: {
+      type: Number,
+      default: 0,
+    },
+    percentage: {
+      type: Number,
+      default: 0,
+    },
+    submissionReason: {
+      type: String,
+      default: "Manual submission",
+    },
+    questionBreakdown: {
+      type: [questionBreakdownSchema],
+      default: [],
+    },
   },
-  year: {
-    type: Number, // Changed from String to Number to match client data
-    required: true,
-  },
-  email: {
-    type: String,
-    required: true,
-  },
-  cheatCount: {
-    type: Number,
-    default: 0, // Individual student's cheat count
-  },
-  score: {
-    type: Number,
-    required: true,
-    default: 0,
-  },
-  answers: {
-    type: Array, // Add answers field to store user responses
-    default: [],
-  },
-  examName: {
-    type: String, // Name of the exam/test
-    required: true,
-  },
-  
-}, {
-  timestamps: true // Add created/updated timestamps
-});
+  {
+    timestamps: true,
+  }
+);
+
+studentResponseSchema.index({ examName: 1, submittedAt: -1 });
+studentResponseSchema.index({ email: 1 });
+studentResponseSchema.index({ marksScored: -1 });
+studentResponseSchema.index({ totalTimeSeconds: 1 });
+studentResponseSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model("StudentResponse", studentResponseSchema);
