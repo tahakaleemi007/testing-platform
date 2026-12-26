@@ -156,7 +156,10 @@ router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
       Rules,
       uniqueCode: uniqueCode.trim(),
       AllowingKeyboard: AllowingKeyboard === "true" || AllowingKeyboard === "yes",
-      requireCamera: requireCamera === "true" || requireCamera === "yes",
+      requireCamera:
+        requireCamera === undefined
+          ? true
+          : requireCamera === "true" || requireCamera === "yes",
       cheatCount: cheatCount ? parseInt(cheatCount) : 0,
       isLive: true,
     });

@@ -121,10 +121,16 @@ describe("Camera proctoring, phone detection events, and admin toggles", () => {
     CheatEvent.find = async () => cheatStore;
   });
 
-  it("exposes requireCamera on /api/examByName and enforces it on /api/attempts/start", async () => {
+  it("exposes requireCamera on /api/examByName (including legacy tests) and enforces it on /api/attempts/start", async () => {
     const infoRes = await requestJson("GET", "/api/examByName/Proctored%20Quiz");
     assert.equal(infoRes.status, 200);
     assert.equal(infoRes.json.requireCamera, true);
+
+    // Simulate legacy DB test where requireCamera was unset (undefined)
+    delete examDoc.requireCamera;
+    const legacyInfoRes = await requestJson("GET", "/api/examByName/Proctored%20Quiz");
+    assert.equal(legacyInfoRes.status, 200);
+    assert.equal(legacyInfoRes.json.requireCamera, true);
 
     const deniedRes = await requestJson("POST", "/api/attempts/start", {
       body: {

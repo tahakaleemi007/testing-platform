@@ -75,7 +75,7 @@ router.post("/start", async (req, res) => {
     if (exam.uniqueCode && String(uniqueCode).trim() !== exam.uniqueCode) {
       return res.status(403).json({ error: "Invalid unique access code." });
     }
-    if (exam.requireCamera && cameraActive !== true) {
+    if (exam.requireCamera !== false && cameraActive !== true) {
       return res.status(403).json({
         error: "Camera access is required to start this proctored test.",
       });
@@ -424,11 +424,6 @@ async function finalizeAttemptSubmission(req, res) {
     }
     if (exam.uniqueCode && String(uniqueCode).trim() !== exam.uniqueCode) {
       return res.status(403).json({ error: "Invalid unique access code." });
-    }
-    if (exam.requireCamera && cameraActive !== true) {
-      return res.status(403).json({
-        error: "Camera access is required to start this proctored test.",
-      });
     }
 
     const questions = normalizeQuestions(exam.json);

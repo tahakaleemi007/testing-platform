@@ -194,6 +194,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
         email: "asha@example.com",
         uniqueCode: "SCI2026",
         examName: "Sample Science Quiz",
+        cameraActive: true,
       },
     });
 

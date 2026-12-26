@@ -62,7 +62,7 @@
     const tracks = activeStream.getVideoTracks();
     if (!tracks || tracks.length === 0) return false;
     const t = tracks[0];
-    return t.readyState === "live" && t.enabled && !t.muted;
+    return t.readyState === "live" && t.enabled;
   }
 
   function sampleLumaFrame(videoEl) {

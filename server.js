@@ -233,7 +233,8 @@ app.patch("/api/toggleCamera/:id", requireAdmin, async (req, res) => {
     if (!test) {
       return res.status(404).json({ success: false, message: "Test not found" });
     }
-    test.requireCamera = !test.requireCamera;
+    const currentlyEnabled = test.requireCamera !== false;
+    test.requireCamera = !currentlyEnabled;
     await test.save();
     return res.json({ success: true, requireCamera: test.requireCamera });
   } catch (err) {
@@ -288,7 +289,7 @@ app.get("/api/examByName/:name", async (req, res) => {
       Rules: exam.Rules,
       cheatCount: exam.cheatCount,
       AllowingKeyboard: exam.AllowingKeyboard,
-      requireCamera: Boolean(exam.requireCamera),
+      requireCamera: exam.requireCamera !== false,
       isLive: exam.isLive,
       questions: sanitizedQuestions,
     });
