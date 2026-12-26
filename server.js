@@ -12,6 +12,7 @@ const attemptRoutes = require("./routes/attempts");
 const resultsRoutes = require("./routes/results");
 const { finalizeAttemptSubmission } = require("./routes/attempts");
 const Exam = require("./models/Test");
+const CheatEvent = require("./models/CheatEvent");
 const { normalizeQuestions } = require("./utils/normalizeQuestions");
 
 // Validate JWT_SECRET configuration on startup
@@ -123,9 +124,59 @@ app.use(express.static(path.join(__dirname, "public")));
 // Report Cheating
 app.post("/cheat", async (req, res) => {
   try {
-    const { studentEmail, examId, eventType, description } = req.body || {};
-    console.log("Cheating reported:", { studentEmail, examId, eventType, description });
-    res.status(200).send("Cheating reported");
+    const {
+      studentEmail,
+      examId,
+      attemptId,
+      questionIndex,
+      eventType,
+      description,
+      evidenceSnapshot,
+    } = req.body || {};
+
+    const allowedEvents = new Set([
+      "tab_switch",
+      "window_blur",
+      "window_focus",
+      "copy_attempt",
+      "paste_attempt",
+      "right_click",
+      "keyboard_shortcut",
+      "dev_tools_open",
+      "fullscreen_exit",
+      "camera_denied",
+      "camera_lost",
+      "camera_covered",
+      "phone_detected",
+      "candidate_absent",
+      "multiple_persons",
+      "suspicious_activity",
+      "other",
+    ]);
+
+    const normalizedType = allowedEvents.has(eventType) ? eventType : "other";
+    const safeSnapshot =
+      typeof evidenceSnapshot === "string" &&
+      evidenceSnapshot.startsWith("data:image/jpeg;base64,") &&
+      evidenceSnapshot.length <= 65000
+        ? evidenceSnapshot
+        : undefined;
+
+    if (studentEmail && typeof studentEmail === "string") {
+      const ev = new CheatEvent({
+        studentEmail: studentEmail.trim().toLowerCase(),
+        examId: examId || undefined,
+        attemptId: attemptId || undefined,
+        questionIndex: typeof questionIndex === "number" ? questionIndex : undefined,
+        eventType: normalizedType,
+        description: typeof description === "string" ? description.slice(0, 300) : String(eventType || ""),
+        evidenceSnapshot: safeSnapshot,
+        actionTaken: "warning_shown",
+      });
+      await ev.save().catch(() => {});
+    }
+
+    res.status(200).json({ recorded: true });
   } catch (err) {
     console.error("Cheating error:", err.message);
     res.status(500).send("Failed to report cheating");
@@ -172,6 +223,22 @@ app.patch("/api/toggleLive/:id", requireAdmin, async (req, res) => {
   }
 });
 
+// Admin: toggle requireCamera status by ID
+app.patch("/api/toggleCamera/:id", requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const test = await Exam.findById(id);
+    if (!test) {
+      return res.status(404).json({ success: false, message: "Test not found" });
+    }
+    test.requireCamera = !test.requireCamera;
+    await test.save();
+    return res.json({ success: true, requireCamera: test.requireCamera });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
 // Health check endpoint
 app.get("/api/health", (req, res) => {
   res.json({
@@ -184,7 +251,7 @@ app.get("/api/health", (req, res) => {
 app.get("/api/tests/live", async (req, res) => {
   try {
     const tests = await Exam.find({ isLive: true })
-      .select("name description date overallDuration perQuestionDuration AllowingKeyboard cheatCount Rules username")
+      .select("name description date overallDuration perQuestionDuration AllowingKeyboard requireCamera cheatCount Rules username")
       .sort({ date: -1 });
     return res.json(tests);
   } catch (err) {
@@ -219,6 +286,7 @@ app.get("/api/examByName/:name", async (req, res) => {
       Rules: exam.Rules,
       cheatCount: exam.cheatCount,
       AllowingKeyboard: exam.AllowingKeyboard,
+      requireCamera: Boolean(exam.requireCamera),
       isLive: exam.isLive,
       questions: sanitizedQuestions,
     });

@@ -45,6 +45,10 @@ const examSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  requireCamera: {
+    type: Boolean,
+    default: false,
+  },
   isLive: {            
     type: Boolean,
     default: false,

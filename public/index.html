@@ -34,6 +34,33 @@
       </div>
     </div>
 
+    <div
+      id="camera-block-overlay"
+      style="
+        display: none;
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.94);
+        backdrop-filter: blur(8px);
+        z-index: 9998;
+        color: #ffffff;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        text-align: center;
+        padding: 24px;
+      "
+    >
+      <div class="card" style="max-width: 440px; color: var(--text); text-align: center">
+        <span class="badge badge-red" style="margin-bottom: 12px">Camera Proctoring Alert</span>
+        <h2 id="camera-block-title" style="margin: 0 0 8px">Camera Action Required</h2>
+        <p id="camera-block-desc" style="margin: 0 0 18px; color: var(--text-muted); font-size: 0.95rem">
+          Keep your camera uncovered and no mobile phones in view to continue.
+        </p>
+        <button id="camera-resume-btn" type="button" class="btn btn-primary btn-block">Re-verify Camera &amp; Resume</button>
+      </div>
+    </div>
+
     <div class="app-shell-narrow" style="max-width: 780px">
       <header class="topbar" id="quiz-topbar">
         <a class="brand" href="/page.html" style="text-decoration: none">
@@ -109,6 +136,35 @@
             </ul>
           </div>
 
+          <div id="camera-setup-card" class="card-subtle" style="display: none; margin: 18px 0">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px">
+              <div>
+                <h3 style="margin: 0 0 4px; font-size: 1rem">Camera Proctoring Verification *</h3>
+                <p style="margin: 0; font-size: 0.85rem; color: var(--text-muted)">
+                  Webcam access &amp; AI phone detection are required to prevent scanning questions.
+                </p>
+              </div>
+              <span id="camera-setup-badge" class="badge badge-amber">Camera Not Enabled</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
+              <video
+                id="setup-camera-preview"
+                autoplay
+                muted
+                playsinline
+                style="width: 160px; height: 112px; border-radius: 10px; background: #0f172a; object-fit: cover; border: 1px solid var(--border-strong);"
+              ></video>
+              <div style="flex: 1; min-width: 180px">
+                <button type="button" id="enable-camera-btn" class="btn btn-primary btn-sm">
+                  Enable Camera Access
+                </button>
+                <p id="camera-setup-hint" style="margin: 8px 0 0; font-size: 0.82rem; color: var(--text-subtle)">
+                  Allow camera permission when prompted.
+                </p>
+              </div>
+            </div>
+          </div>
+
           <button type="submit" id="start-btn" class="btn btn-primary btn-block">Start Assessment</button>
         </form>
       </div>
@@ -137,7 +193,10 @@
           Proctoring warning recorded! Stay in fullscreen and do not switch tabs.
         </div>
 
-        <div class="question"></div>
+        <div class="question-stage" style="position: relative">
+          <div id="question-watermark" class="question-watermark" aria-hidden="true"></div>
+          <div class="question"></div>
+        </div>
 
         <div class="nav-buttons">
           <button type="button" class="btn btn-secondary" onclick="prevQuestion()" id="prevBtn" style="display: none">
@@ -155,6 +214,12 @@
       </div>
     </div>
 
+    <div id="camera-monitor-pip" class="camera-pip" style="display: none">
+      <video id="monitor-camera-video" autoplay muted playsinline></video>
+      <div id="camera-monitor-status" class="camera-pip-status">AI Proctor Active</div>
+    </div>
+
+    <script src="/camera-proctor.js"></script>
     <script src="/script1.js"></script>
   </body>
 </html>

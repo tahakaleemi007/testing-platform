@@ -369,7 +369,39 @@ async function openAttemptDetail(attemptId) {
             })
             .join("");
 
-    modalBody.innerHTML = `${statsHtml}<h3 style="margin: 0 0 12px; font-size: 1.05rem">Question-by-Question Review</h3>${questionsHtml}`;
+    const cheatEvents = Array.isArray(a.cheatEvents) ? a.cheatEvents : [];
+    const cheatEventsHtml =
+      cheatEvents.length === 0
+        ? ""
+        : `
+          <h3 style="margin: 18px 0 10px; font-size: 1.05rem">Proctoring &amp; Camera Events (${cheatEvents.length})</h3>
+          <div style="display: grid; gap: 10px; margin-bottom: 18px">
+            ${cheatEvents
+              .map((ev) => {
+                const snapHtml =
+                  typeof ev.evidenceSnapshot === "string" &&
+                  ev.evidenceSnapshot.startsWith("data:image/jpeg;base64,")
+                    ? `<img src="${ev.evidenceSnapshot}" alt="Proctoring snapshot" style="width: 112px; height: 84px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border-strong); flex-shrink: 0;" />`
+                    : "";
+                return `
+                  <div class="card-subtle" style="padding: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+                    <div>
+                      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px">
+                        <span class="badge badge-red">${escapeHtml(ev.eventType || "event")}</span>
+                        ${typeof ev.questionIndex === "number" ? `<span class="badge badge-blue">Q${ev.questionIndex + 1}</span>` : ""}
+                        <span style="font-size: 0.78rem; color: var(--text-subtle)">${escapeHtml(formatDateTime(ev.timestamp))}</span>
+                      </div>
+                      <div style="font-size: 0.88rem; color: var(--text)">${escapeHtml(ev.description || "")}</div>
+                    </div>
+                    ${snapHtml}
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+
+    modalBody.innerHTML = `${statsHtml}${cheatEventsHtml}<h3 style="margin: 0 0 12px; font-size: 1.05rem">Question-by-Question Review</h3>${questionsHtml}`;
   } catch (err) {
     modalBody.innerHTML = `<div class="alert alert-error show">${escapeHtml(err.message)}</div>`;
   }

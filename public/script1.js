@@ -118,6 +118,61 @@ function clearSetupError() {
   if (box) box.className = "alert";
 }
 
+function updateQuestionWatermark() {
+  const wm = document.getElementById("question-watermark");
+  if (!wm) return;
+  const email = document.getElementById("email")?.value?.trim() || "";
+  const cid = document.getElementById("candidate-id")?.value?.trim() || "";
+  const tag = [email, cid].filter(Boolean).join(" · ");
+  const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  wm.textContent = tag ? `${tag} · ${ts}` : "";
+}
+
+function startCameraMonitoringIfRequired() {
+  if (!exam?.requireCamera || !window.CameraProctor) return;
+  const pip = document.getElementById("camera-monitor-pip");
+  const monitorVideo = document.getElementById("monitor-camera-video");
+  const statusEl = document.getElementById("camera-monitor-status");
+  const blockOverlay = document.getElementById("camera-block-overlay");
+  const blockTitle = document.getElementById("camera-block-title");
+  const blockDesc = document.getElementById("camera-block-desc");
+
+  if (pip) pip.style.display = "block";
+
+  const setBlockOverlay = (blocked, title, desc) => {
+    if (!blockOverlay || isLocked || isSubmitting) return;
+    if (blocked) {
+      if (blockTitle && title) blockTitle.textContent = title;
+      if (blockDesc && desc) blockDesc.textContent = desc;
+      blockOverlay.style.display = "flex";
+    } else {
+      blockOverlay.style.display = "none";
+    }
+  };
+
+  if (!window.CameraProctor.hasLiveVideoTrack()) {
+    setBlockOverlay(
+      true,
+      "Re-enable Camera to Continue",
+      "This proctored test requires active camera monitoring. Allow camera access to continue."
+    );
+    return;
+  }
+
+  window.CameraProctor.startMonitoring({
+    monitorVideoEl: monitorVideo,
+    onStatusChange: (label, tone) => {
+      if (!statusEl) return;
+      statusEl.textContent = label;
+      statusEl.className = `camera-pip-status${tone === "danger" ? " danger" : tone === "warning" ? " warning" : ""}`;
+    },
+    onBlockChange: setBlockOverlay,
+    onViolation: (eventType, description, evidenceSnapshot) => {
+      recordViolation(eventType, description, evidenceSnapshot);
+    },
+  });
+}
+
 function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSeconds } = {}) {
   keyBlock = true;
   document.getElementById("setup-container").style.display = "none";
@@ -126,8 +181,10 @@ function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSecon
   document.getElementById("quiz-title").textContent = exam.name;
 
   updateCheatCounter();
+  updateQuestionWatermark();
   showQuestion();
   setupAntiCheat();
+  startCameraMonitoringIfRequired();
   requestFullscreen().catch(() => {});
 
   const timerLabel = document.getElementById("timer-label");
@@ -283,7 +340,41 @@ async function preloadExamMetadata() {
       <span class="badge badge-blue">${questions.length} Questions</span>
       <span class="badge badge-blue">${timingBadge}</span>
       <span class="badge badge-amber">Max Cheat Warnings: ${totalCheatCount}</span>
+      ${data.requireCamera ? '<span class="badge badge-red">Camera &amp; AI Phone Proctored</span>' : ""}
     `;
+
+    if (data.requireCamera) {
+      const camCard = document.getElementById("camera-setup-card");
+      const enableCamBtn = document.getElementById("enable-camera-btn");
+      const camBadge = document.getElementById("camera-setup-badge");
+      const camHint = document.getElementById("camera-setup-hint");
+      const previewVideo = document.getElementById("setup-camera-preview");
+      if (camCard) camCard.style.display = "block";
+
+      if (enableCamBtn && window.CameraProctor) {
+        enableCamBtn.addEventListener("click", async () => {
+          enableCamBtn.disabled = true;
+          enableCamBtn.textContent = "Requesting...";
+          try {
+            await window.CameraProctor.requestCamera(previewVideo);
+            if (camBadge) {
+              camBadge.textContent = "Camera Ready";
+              camBadge.className = "badge badge-green";
+            }
+            if (camHint) camHint.textContent = "Camera verified. Keep your face visible and no phone in frame.";
+            enableCamBtn.textContent = "Camera Enabled";
+          } catch (camErr) {
+            if (camBadge) {
+              camBadge.textContent = "Camera Denied";
+              camBadge.className = "badge badge-red";
+            }
+            if (camHint) camHint.textContent = camErr.message || "Camera permission is required.";
+            enableCamBtn.disabled = false;
+            enableCamBtn.textContent = "Retry Camera Access";
+          }
+        });
+      }
+    }
 
     if (data.Rules && data.Rules.trim()) {
       rulesEl.textContent = data.Rules;
@@ -313,6 +404,7 @@ function showQuestion() {
 
   document.getElementById("current-question").textContent = index + 1;
   document.getElementById("total-questions").textContent = questions.length;
+  updateQuestionWatermark();
 
   const questionSpace = document.querySelector(".question");
   const options = ["a", "b", "c", "d"].filter((k) => q[k] !== undefined && q[k] !== null);
@@ -507,6 +599,9 @@ async function submitAnswers(reason = "Manual submission") {
     }
 
     clearLocalAttemptState(payload.examName, activeAttemptId);
+    if (window.CameraProctor) {
+      window.CameraProctor.stop();
+    }
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
@@ -549,29 +644,32 @@ function showCheatWarning() {
   }
 }
 
-function reportCheating(reason) {
+function reportCheating(eventType, description, evidenceSnapshot) {
   fetch("/cheat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       studentEmail: document.getElementById("email").value.trim(),
       examId: exam?._id,
-      eventType: reason,
-      description: reason,
+      attemptId: activeAttemptId,
+      questionIndex: index,
+      eventType,
+      description: description || eventType,
+      evidenceSnapshot,
     }),
   }).catch(() => {});
 }
 
-function recordViolation(reason) {
+function recordViolation(eventType, description, evidenceSnapshot) {
   if (isLocked || isSubmitting) return;
   cheatCount++;
   updateCheatCounter();
   showCheatWarning();
-  reportCheating(reason);
+  reportCheating(eventType, description || eventType, evidenceSnapshot);
   syncProgressToServer();
 
   if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
-    submitAnswers(`Auto-submitted (${reason})`);
+    submitAnswers(`Auto-submitted (${description || eventType})`);
   }
 }
 
@@ -591,7 +689,7 @@ function setupAntiCheat() {
     const overlay = document.getElementById("fs-exit-overlay");
     if (!document.fullscreenElement && !isLocked && !isSubmitting) {
       if (overlay) overlay.style.display = "flex";
-      recordViolation("Exited fullscreen");
+      recordViolation("fullscreen_exit", "Exited fullscreen");
     } else if (overlay) {
       overlay.style.display = "none";
     }
@@ -605,6 +703,27 @@ function setupAntiCheat() {
           document.getElementById("fs-exit-overlay").style.display = "none";
         })
         .catch(() => {});
+    });
+  }
+
+  const cameraResumeBtn = document.getElementById("camera-resume-btn");
+  if (cameraResumeBtn) {
+    cameraResumeBtn.addEventListener("click", async () => {
+      if (!window.CameraProctor) return;
+      cameraResumeBtn.disabled = true;
+      cameraResumeBtn.textContent = "Checking camera...";
+      try {
+        await window.CameraProctor.requestCamera(
+          document.getElementById("monitor-camera-video")
+        );
+        document.getElementById("camera-block-overlay").style.display = "none";
+        startCameraMonitoringIfRequired();
+      } catch {
+        alert("Camera access is required to continue this proctored test.");
+      } finally {
+        cameraResumeBtn.disabled = false;
+        cameraResumeBtn.textContent = "Re-verify Camera & Resume";
+      }
     });
   }
 
@@ -627,7 +746,7 @@ function setupAntiCheat() {
     if (isDevtools || !keyboardPermission) {
       e.preventDefault();
       if (isDevtools) {
-        recordViolation("Developer tools shortcut");
+        recordViolation("dev_tools_open", "Developer tools shortcut");
       }
     }
   });
@@ -661,6 +780,24 @@ document.addEventListener("DOMContentLoaded", () => {
       return showSetupError("Please enter the unique access code.");
     }
 
+    if (exam.requireCamera && window.CameraProctor && !window.CameraProctor.hasLiveVideoTrack()) {
+      try {
+        await window.CameraProctor.requestCamera(
+          document.getElementById("setup-camera-preview")
+        );
+        const camBadge = document.getElementById("camera-setup-badge");
+        if (camBadge) {
+          camBadge.textContent = "Camera Ready";
+          camBadge.className = "badge badge-green";
+        }
+      } catch {
+        reportCheating("camera_denied", "Candidate denied camera permission at start");
+        return showSetupError(
+          "Camera access is required for this proctored test. Please allow camera permission and try again."
+        );
+      }
+    }
+
     const startBtn = document.getElementById("start-btn");
     startBtn.disabled = true;
     startBtn.textContent = "Starting...";
@@ -677,6 +814,7 @@ document.addEventListener("DOMContentLoaded", () => {
           email,
           uniqueCode: enteredCode,
           examName: exam.name,
+          cameraActive: Boolean(window.CameraProctor?.hasLiveVideoTrack()),
         }),
       });
       const startData = await startRes.json();

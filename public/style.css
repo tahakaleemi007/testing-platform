@@ -644,7 +644,72 @@ a:hover {
   }
 }
 
+.question-watermark {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.9rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: rgba(15, 23, 42, 0.06);
+  transform: rotate(-18deg);
+  text-align: center;
+  z-index: 1;
+}
+
+.camera-pip {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  width: 176px;
+  background: #0f172a;
+  border: 2px solid var(--border-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-md);
+  z-index: 900;
+}
+
+.camera-pip video {
+  display: block;
+  width: 100%;
+  height: 118px;
+  object-fit: cover;
+}
+
+.camera-pip-status {
+  padding: 5px 8px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-align: center;
+  color: #ecfdf5;
+  background: #059669;
+}
+
+.camera-pip-status.warning {
+  background: #d97706;
+  color: #fffbeb;
+}
+
+.camera-pip-status.danger {
+  background: #dc2626;
+  color: #fef2f2;
+}
+
 @media (max-width: 720px) {
+  .camera-pip {
+    width: 124px;
+    right: 10px;
+    bottom: 10px;
+  }
+  .camera-pip video {
+    height: 86px;
+  }
   .grid-2,
   .kpi-grid,
   .filter-grid {
