@@ -27,9 +27,11 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
   const doc =
     rawDoc && typeof rawDoc.toObject === "function" ? rawDoc.toObject() : { ...rawDoc };
 
-  const attemptDate = doc.attemptDate || doc.startedAt || doc.createdAt || doc.submittedAt || null;
+  const attemptDate =
+    doc.attemptDate || doc.timestamp || doc.startedAt || doc.createdAt || doc.submittedAt || null;
+  const timestamp = doc.timestamp || doc.submittedAt || doc.createdAt || attemptDate;
   const startedAt = doc.startedAt || doc.createdAt || attemptDate;
-  const submittedAt = doc.submittedAt || doc.createdAt || attemptDate;
+  const submittedAt = doc.submittedAt || doc.timestamp || doc.createdAt || attemptDate;
 
   const hasStoredBreakdown =
     Array.isArray(doc.questionBreakdown) && doc.questionBreakdown.length > 0;
@@ -44,6 +46,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
       year: doc.year ?? null,
       examName: doc.examName || "Unknown Test",
       attemptDate,
+      timestamp,
       startedAt,
       submittedAt,
       totalTimeSeconds: Math.max(0, Number(doc.totalTimeSeconds) || 0),
@@ -80,6 +83,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
         year: doc.year ?? null,
         examName: doc.examName || exam.name,
         attemptDate,
+        timestamp,
         startedAt,
         submittedAt,
         totalTimeSeconds: Math.max(0, Number(doc.totalTimeSeconds) || 0),
@@ -113,6 +117,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
     year: doc.year ?? null,
     examName: doc.examName || "Unknown Test",
     attemptDate,
+    timestamp,
     startedAt,
     submittedAt,
     totalTimeSeconds: Math.max(0, Number(doc.totalTimeSeconds) || 0),

@@ -36,6 +36,7 @@
           <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap">
             <span id="result-score" class="badge badge-green"></span>
             <span id="result-correct" class="badge badge-blue"></span>
+            <span id="result-time" class="badge badge-amber" style="display: none"></span>
           </div>
         </div>
 
@@ -55,6 +56,14 @@
           document.getElementById("result-exam").textContent = result.examName || "Quiz";
           document.getElementById("result-score").textContent = `Score: ${result.score}%`;
           document.getElementById("result-correct").textContent = `${result.correctAnswers} / ${result.totalQuestions} Correct`;
+          if (typeof result.totalTimeSeconds === "number" && result.totalTimeSeconds >= 0) {
+            const secs = Math.round(result.totalTimeSeconds);
+            const mins = Math.floor(secs / 60);
+            const rem = secs % 60;
+            const timeEl = document.getElementById("result-time");
+            timeEl.textContent = `Time: ${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+            timeEl.style.display = "inline-flex";
+          }
         }
       } catch {}
     </script>

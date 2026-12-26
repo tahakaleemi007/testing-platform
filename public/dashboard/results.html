@@ -30,7 +30,10 @@
               Inspect candidate attempts, filter performance metrics, and review question-by-question breakdowns.
             </p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="refresh-btn">Refresh</button>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-btn">Refresh</button>
+            <button type="button" class="btn btn-danger btn-sm" id="delete-all-btn">Delete All Records</button>
+          </div>
         </div>
 
         <div id="results-alert" class="alert"></div>
@@ -145,7 +148,7 @@
               <tr>
                 <th>Candidate</th>
                 <th>Test</th>
-                <th>Date</th>
+                <th>Date &amp; Timestamp</th>
                 <th>Marks</th>
                 <th>Percentage</th>
                 <th>Correct</th>
@@ -177,7 +180,10 @@
             <h2 id="modal-title" style="margin: 0 0 4px; font-size: 1.35rem">Attempt Details</h2>
             <p id="modal-subtitle" style="margin: 0; color: var(--text-muted); font-size: 0.9rem"></p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="close-modal-btn">Close</button>
+          <div style="display: flex; gap: 8px; flex-shrink: 0">
+            <button type="button" class="btn btn-danger btn-sm" id="delete-attempt-btn" style="display: none">Delete</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="close-modal-btn">Close</button>
+          </div>
         </div>
 
         <div id="modal-body"></div>

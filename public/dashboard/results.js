@@ -69,8 +69,9 @@ const state = {
 };
 
 let searchDebounce = null;
+let activeDetailAttemptId = null;
 
-function showAlert(msg) {
+function showAlert(msg, type = "error") {
   const box = document.getElementById("results-alert");
   if (!box) return;
   if (!msg) {
@@ -79,7 +80,7 @@ function showAlert(msg) {
     return;
   }
   box.textContent = msg;
-  box.className = "alert show alert-error";
+  box.className = `alert show ${type === "success" ? "alert-success" : "alert-error"}`;
 }
 
 function buildQueryParams() {
@@ -163,7 +164,10 @@ function renderTable(attempts, pagination) {
         <div style="font-size: 0.8rem; color: var(--text-subtle)">${idSub}</div>
       </td>
       <td>${escapeHtml(a.examName)}</td>
-      <td style="white-space: nowrap">${escapeHtml(formatShortDate(a.attemptDate || a.submittedAt))}</td>
+      <td style="white-space: nowrap">
+        <div>${escapeHtml(formatShortDate(a.timestamp || a.submittedAt || a.attemptDate))}</div>
+        <div style="font-size: 0.78rem; color: var(--text-subtle)">${escapeHtml(formatDateTime(a.timestamp || a.submittedAt || a.attemptDate))}</div>
+      </td>
       <td class="mono">${a.marksScored} / ${a.totalMarks}</td>
       <td><span class="badge ${pctBadge}">${pct}%</span></td>
       <td class="mono" style="color: var(--success)">${a.correctCount}</td>
@@ -247,6 +251,9 @@ async function openAttemptDetail(attemptId) {
 
   const modal = document.getElementById("detail-modal");
   const modalBody = document.getElementById("modal-body");
+  const deleteBtn = document.getElementById("delete-attempt-btn");
+  activeDetailAttemptId = attemptId;
+  if (deleteBtn) deleteBtn.style.display = "none";
   document.getElementById("modal-test-badge").textContent = "Loading...";
   document.getElementById("modal-title").textContent = "Attempt Details";
   document.getElementById("modal-subtitle").textContent = "";
@@ -267,6 +274,7 @@ async function openAttemptDetail(attemptId) {
     }
 
     const a = data.attempt;
+    if (deleteBtn) deleteBtn.style.display = "inline-flex";
     document.getElementById("modal-test-badge").textContent = a.examName || "Test";
     document.getElementById("modal-title").textContent = a.name || "Candidate";
     const metaParts = [a.email];
@@ -368,7 +376,79 @@ async function openAttemptDetail(attemptId) {
 }
 
 function closeModal() {
+  activeDetailAttemptId = null;
+  const deleteBtn = document.getElementById("delete-attempt-btn");
+  if (deleteBtn) deleteBtn.style.display = "none";
   document.getElementById("detail-modal").classList.remove("open");
+}
+
+async function deleteAllRecords() {
+  if (!confirm("Delete ALL previous test attempt records? This cannot be undone.")) {
+    return;
+  }
+  const token = getToken();
+  if (!token) {
+    redirectToLogin();
+    return;
+  }
+
+  const btn = document.getElementById("delete-all-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/results", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      redirectToLogin();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Failed to delete records.");
+    }
+    state.page = 1;
+    await fetchResults();
+    showAlert(
+      `Deleted ${data.deletedResponses ?? 0} attempt record(s) and ${data.deletedSessions ?? 0} session(s).`,
+      "success"
+    );
+  } catch (err) {
+    showAlert(err.message || "Failed to delete records.");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function deleteSingleAttempt() {
+  if (!activeDetailAttemptId) return;
+  if (!confirm("Delete this test attempt record? This cannot be undone.")) {
+    return;
+  }
+  const token = getToken();
+  if (!token) {
+    redirectToLogin();
+    return;
+  }
+  try {
+    const res = await fetch(`/api/results/${encodeURIComponent(activeDetailAttemptId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      redirectToLogin();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || "Failed to delete attempt.");
+    }
+    closeModal();
+    await fetchResults();
+    showAlert("Test attempt deleted.", "success");
+  } catch (err) {
+    showAlert(err.message || "Failed to delete attempt.");
+  }
 }
 
 function clearFilters() {
@@ -455,6 +535,8 @@ function bindFilterListeners() {
   document.getElementById("clear-filters-btn").addEventListener("click", clearFilters);
   document.getElementById("empty-clear-btn").addEventListener("click", clearFilters);
   document.getElementById("refresh-btn").addEventListener("click", fetchResults);
+  document.getElementById("delete-all-btn").addEventListener("click", deleteAllRecords);
+  document.getElementById("delete-attempt-btn").addEventListener("click", deleteSingleAttempt);
 
   document.getElementById("prev-page-btn").addEventListener("click", () => {
     if (state.page > 1) {

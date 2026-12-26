@@ -15,6 +15,7 @@ const { normalizeAttemptRecord, queryAttempts } = require("../utils/resultsQuery
 const Exam = require("../models/Test");
 const AttemptSession = require("../models/AttemptSession");
 const StudentResponse = require("../models/StudentResponse");
+const CheatEvent = require("../models/CheatEvent");
 
 let server;
 let baseUrl;
@@ -62,6 +63,10 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
   const origRespFind = StudentResponse.find;
   const origRespFindById = StudentResponse.findById;
   const origRespSave = StudentResponse.prototype.save;
+  const origRespDeleteMany = StudentResponse.deleteMany;
+  const origRespFindByIdAndDelete = StudentResponse.findByIdAndDelete;
+  const origSessionDeleteMany = AttemptSession.deleteMany;
+  const origCheatDeleteMany = CheatEvent.deleteMany;
 
   const sampleQuestions = [
     { question: "Q1?", a: "One", b: "Two", c: "Three", d: "Four", correct: ["b"] },
@@ -102,6 +107,10 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     StudentResponse.find = origRespFind;
     StudentResponse.findById = origRespFindById;
     StudentResponse.prototype.save = origRespSave;
+    StudentResponse.deleteMany = origRespDeleteMany;
+    StudentResponse.findByIdAndDelete = origRespFindByIdAndDelete;
+    AttemptSession.deleteMany = origSessionDeleteMany;
+    CheatEvent.deleteMany = origCheatDeleteMany;
     await new Promise((resolve) => server.close(resolve));
   });
 
@@ -130,6 +139,32 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
       responsesStore.set(String(this._id), record);
       return record;
     };
+    StudentResponse.deleteMany = async () => {
+      const count = responsesStore.size;
+      responsesStore.clear();
+      return { deletedCount: count };
+    };
+    StudentResponse.findByIdAndDelete = async (id) => {
+      const existing = responsesStore.get(String(id)) || null;
+      if (existing) responsesStore.delete(String(id));
+      return existing;
+    };
+    AttemptSession.deleteMany = async (filter = {}) => {
+      if (filter && filter.studentResponseId) {
+        let count = 0;
+        for (const [k, v] of sessionsStore.entries()) {
+          if (String(v.studentResponseId) === String(filter.studentResponseId)) {
+            sessionsStore.delete(k);
+            count++;
+          }
+        }
+        return { deletedCount: count };
+      }
+      const count = sessionsStore.size;
+      sessionsStore.clear();
+      return { deletedCount: count };
+    };
+    CheatEvent.deleteMany = async () => ({ deletedCount: 0 });
   });
 
   it("blocks unauthenticated and non-admin requests to /api/results endpoints", async () => {
@@ -244,6 +279,10 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     const attempt = detailRes.json.attempt;
     assert.equal(attempt.name, "Asha Verma");
     assert.equal(attempt.candidateId, "24BCS101");
+    assert.ok(attempt.timestamp);
+    assert.ok(attempt.startedAt);
+    assert.ok(attempt.submittedAt);
+    assert.ok(attempt.totalTimeSeconds >= 44);
     assert.equal(attempt.cheatCount, 1); // monotonic, not lowered to 0
     assert.equal(attempt.totalQuestions, 3);
     assert.equal(attempt.attemptedCount, 2);
@@ -400,5 +439,40 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     assert.equal(normalized.totalQuestions, 2);
     assert.equal(normalized.attemptedCount, 1);
     assert.equal(normalized.skippedCount, 1);
+  });
+
+  it("enforces admin auth and deletes single or all previous records", async () => {
+    const unauthAll = await requestJson("DELETE", "/api/results");
+    assert.equal(unauthAll.status, 401);
+    const unauthOne = await requestJson("DELETE", "/api/results/r1");
+    assert.equal(unauthOne.status, 401);
+
+    responsesStore.set("r1", { _id: "r1", name: "User 1", email: "u1@example.com", examName: "Sample Science Quiz" });
+    responsesStore.set("r2", { _id: "r2", name: "User 2", email: "u2@example.com", examName: "Sample Science Quiz" });
+    sessionsStore.set("s1", { _id: "s1", status: "submitted" });
+
+    const adminToken = makeAdminToken();
+
+    const delOne = await requestJson("DELETE", "/api/results/r1", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delOne.status, 200);
+    assert.equal(delOne.json.success, true);
+    assert.equal(responsesStore.size, 1);
+
+    const missingDel = await requestJson("DELETE", "/api/results/nonexistent", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(missingDel.status, 404);
+
+    const delAll = await requestJson("DELETE", "/api/results", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delAll.status, 200);
+    assert.equal(delAll.json.success, true);
+    assert.equal(delAll.json.deletedResponses, 1);
+    assert.equal(delAll.json.deletedSessions, 1);
+    assert.equal(responsesStore.size, 0);
+    assert.equal(sessionsStore.size, 0);
   });
 });

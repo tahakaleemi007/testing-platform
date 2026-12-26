@@ -1,6 +1,8 @@
 const express = require("express");
 const Exam = require("../models/Test");
 const StudentResponse = require("../models/StudentResponse");
+const AttemptSession = require("../models/AttemptSession");
+const CheatEvent = require("../models/CheatEvent");
 const { requireAdmin } = require("./auth");
 const { normalizeAttemptRecord, queryAttempts } = require("../utils/resultsQuery");
 
@@ -47,6 +49,27 @@ router.get("/", async (req, res) => {
   }
 });
 
+// Delete all previous test attempt records (responses, active/past sessions, cheat events)
+router.delete("/", async (req, res) => {
+  try {
+    const [respResult, sessionResult, cheatResult] = await Promise.all([
+      StudentResponse.deleteMany({}),
+      AttemptSession.deleteMany({}),
+      CheatEvent.deleteMany({}),
+    ]);
+
+    return res.json({
+      success: true,
+      deletedResponses: respResult?.deletedCount ?? 0,
+      deletedSessions: sessionResult?.deletedCount ?? 0,
+      deletedCheatEvents: cheatResult?.deletedCount ?? 0,
+    });
+  } catch (err) {
+    console.error("Delete all results error:", err.message);
+    return res.status(500).json({ error: "Failed to delete test records." });
+  }
+});
+
 // Get full question-by-question details for a single attempt
 router.get("/:id", async (req, res) => {
   try {
@@ -64,6 +87,26 @@ router.get("/:id", async (req, res) => {
     }
     console.error("Result detail error:", err.message);
     return res.status(500).json({ error: "Failed to fetch test attempt details." });
+  }
+});
+
+// Delete a single test attempt record by ID
+router.delete("/:id", async (req, res) => {
+  try {
+    const deleted = await StudentResponse.findByIdAndDelete(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: "Test attempt not found." });
+    }
+    await AttemptSession.deleteMany({ studentResponseId: deleted._id }).catch(() => {});
+    await CheatEvent.deleteMany({ studentResponseId: deleted._id }).catch(() => {});
+
+    return res.json({ success: true, message: "Test attempt deleted." });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Test attempt not found." });
+    }
+    console.error("Delete result error:", err.message);
+    return res.status(500).json({ error: "Failed to delete test attempt." });
   }
 });
 

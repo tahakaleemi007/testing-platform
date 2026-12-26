@@ -75,6 +75,10 @@ const studentResponseSchema = new mongoose.Schema(
     attemptDate: {
       type: Date,
     },
+    timestamp: {
+      type: Date,
+      default: Date.now,
+    },
     startedAt: {
       type: Date,
     },
