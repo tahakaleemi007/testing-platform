@@ -30,11 +30,11 @@ function escapeHtml(str) {
 }
 
 function getAttemptStorageKey(examName) {
-  return `gdg_active_attempt_${String(examName || "").trim().toLowerCase()}`;
+  return `quiz_studio_active_attempt_${String(examName || "").trim().toLowerCase()}`;
 }
 
 function getDraftStorageKey(attemptId) {
-  return `gdg_draft_answers_${attemptId}`;
+  return `quiz_studio_draft_answers_${attemptId}`;
 }
 
 function saveLocalAttemptSession(examName, attemptId, attemptToken) {

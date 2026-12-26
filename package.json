@@ -1,5 +1,5 @@
 {
-  "name": "mvp",
+  "name": "quiz-studio",
   "version": "1.0.0",
   "main": "server.js",
   "scripts": {
@@ -30,10 +30,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/rudraPratapSing-H/Test-GDG-IETDAVV-.git"
+    "url": "git+https://github.com/tahakaleemi007/testing-platform.git"
   },
   "bugs": {
-    "url": "https://github.com/rudraPratapSing-H/Test-GDG-IETDAVV-/issues"
+    "url": "https://github.com/tahakaleemi007/testing-platform/issues"
   },
-  "homepage": "https://github.com/rudraPratapSing-H/Test-GDG-IETDAVV-#readme"
+  "homepage": "https://github.com/tahakaleemi007/testing-platform#readme"
 }

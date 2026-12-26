@@ -1,4 +1,4 @@
-# Test-GDG-IETDAVV Quiz Platform
+# Quiz Studio
 
 A modern, reusable, and efficient web application for creating, managing, and attempting online quizzes with robust anti-cheating features and flexible timer modes.
 
