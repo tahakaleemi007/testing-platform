@@ -369,6 +369,19 @@ async function openAttemptDetail(attemptId) {
             })
             .join("");
 
+    const eventLabels = {
+      phone_detected: "Phone Detected",
+      camera_in_front: "Camera / Device in Front of Screen",
+      hand_movement: "Suspicious Hand Movement",
+      camera_covered: "Camera Covered / Dark",
+      camera_lost: "Camera Disconnected",
+      camera_denied: "Camera Permission Denied",
+      candidate_absent: "Candidate Not Visible",
+      multiple_persons: "Multiple People Detected",
+      fullscreen_exit: "Exited Fullscreen",
+      dev_tools_open: "DevTools Shortcut",
+    };
+
     const cheatEvents = Array.isArray(a.cheatEvents) ? a.cheatEvents : [];
     const cheatEventsHtml =
       cheatEvents.length === 0
@@ -378,6 +391,7 @@ async function openAttemptDetail(attemptId) {
           <div style="display: grid; gap: 10px; margin-bottom: 18px">
             ${cheatEvents
               .map((ev) => {
+                const label = eventLabels[ev.eventType] || ev.eventType || "event";
                 const snapHtml =
                   typeof ev.evidenceSnapshot === "string" &&
                   ev.evidenceSnapshot.startsWith("data:image/jpeg;base64,")
@@ -387,7 +401,7 @@ async function openAttemptDetail(attemptId) {
                   <div class="card-subtle" style="padding: 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
                     <div>
                       <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 4px">
-                        <span class="badge badge-red">${escapeHtml(ev.eventType || "event")}</span>
+                        <span class="badge badge-red">${escapeHtml(label)}</span>
                         ${typeof ev.questionIndex === "number" ? `<span class="badge badge-blue">Q${ev.questionIndex + 1}</span>` : ""}
                         <span style="font-size: 0.78rem; color: var(--text-subtle)">${escapeHtml(formatDateTime(ev.timestamp))}</span>
                       </div>

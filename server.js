@@ -147,6 +147,8 @@ app.post("/cheat", async (req, res) => {
       "camera_denied",
       "camera_lost",
       "camera_covered",
+      "camera_in_front",
+      "hand_movement",
       "phone_detected",
       "candidate_absent",
       "multiple_persons",

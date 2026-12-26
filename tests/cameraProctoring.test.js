@@ -225,4 +225,30 @@ describe("Camera proctoring, phone detection events, and admin toggles", () => {
     assert.equal(detailRes.json.attempt.cheatEvents[0].eventType, "phone_detected");
     assert.equal(detailRes.json.attempt.cheatEvents[0].evidenceSnapshot, snapshot);
   });
+
+  it("persists hand_movement and camera_in_front events accurately", async () => {
+    const r1 = await requestJson("POST", "/cheat", {
+      body: {
+        studentEmail: "stud@example.com",
+        examId: examDoc._id,
+        questionIndex: 0,
+        eventType: "hand_movement",
+        description: "Suspicious hand movement detected (29% motion)",
+      },
+    });
+    const r2 = await requestJson("POST", "/cheat", {
+      body: {
+        studentEmail: "stud@example.com",
+        examId: examDoc._id,
+        questionIndex: 0,
+        eventType: "camera_in_front",
+        description: "Suspected camera or bright screen held in front of display",
+      },
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(cheatStore.length, 2);
+    assert.equal(cheatStore[0].eventType, "hand_movement");
+    assert.equal(cheatStore[1].eventType, "camera_in_front");
+  });
 });

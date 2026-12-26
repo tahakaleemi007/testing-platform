@@ -5,10 +5,21 @@
   let monitorTimer = null;
   let hiddenCanvas = null;
   let hiddenCtx = null;
+
+  // Frame analysis state for hand movement & camera-in-front detection
+  let prevLumaFrame = null;
+  let baselineLumaFrame = null;
+  let baselineBrightRatio = 0;
   let absentStreak = 0;
   let multiPersonStreak = 0;
-  const lastViolationAt = new Map();
+  let handMotionStreak = 0;
+  let cameraFrontStreak = 0;
+
+  const FRAME_W = 96;
+  const FRAME_H = 72;
+  const SCAN_INTERVAL_MS = 1000;
   const VIOLATION_COOLDOWN_MS = 7000;
+  const lastViolationAt = new Map();
 
   function loadScript(src) {
     return new Promise((resolve, reject) => {
@@ -38,7 +49,7 @@
         detectorModel = await global.cocoSsd.load({ base: "lite_mobilenet_v2" });
       }
     } catch {
-      // Fallback: brightness/stream liveness monitoring still runs even if CDN is unreachable
+      // Fallback: pure-canvas motion, hand-raise & camera-in-front heuristics still run
       detectorModel = null;
     } finally {
       detectorLoading = false;
@@ -54,31 +65,115 @@
     return t.readyState === "live" && t.enabled && !t.muted;
   }
 
-  function analyzeFrameLuminance(videoEl) {
+  function sampleLumaFrame(videoEl) {
     if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
-      return { ready: false };
+      return null;
     }
     if (!hiddenCanvas) {
       hiddenCanvas = document.createElement("canvas");
-      hiddenCanvas.width = 96;
-      hiddenCanvas.height = 72;
+      hiddenCanvas.width = FRAME_W;
+      hiddenCanvas.height = FRAME_H;
       hiddenCtx = hiddenCanvas.getContext("2d", { willReadFrequently: true });
     }
-    hiddenCtx.drawImage(videoEl, 0, 0, hiddenCanvas.width, hiddenCanvas.height);
-    const data = hiddenCtx.getImageData(0, 0, hiddenCanvas.width, hiddenCanvas.height).data;
+    hiddenCtx.drawImage(videoEl, 0, 0, FRAME_W, FRAME_H);
+    const data = hiddenCtx.getImageData(0, 0, FRAME_W, FRAME_H).data;
+    const luma = new Float32Array(FRAME_W * FRAME_H);
 
     let sum = 0;
     let sumSq = 0;
-    const pixelCount = data.length / 4;
-    for (let i = 0; i < data.length; i += 4) {
-      const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-      sum += luma;
-      sumSq += luma * luma;
+    for (let p = 0, i = 0; p < luma.length; p++, i += 4) {
+      const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      luma[p] = y;
+      sum += y;
+      sumSq += y * y;
     }
-    const mean = sum / pixelCount;
-    const variance = Math.max(0, sumSq / pixelCount - mean * mean);
-    const stdDev = Math.sqrt(variance);
-    return { ready: true, mean, stdDev };
+    const mean = sum / luma.length;
+    const variance = Math.max(0, sumSq / luma.length - mean * mean);
+    return { luma, mean, stdDev: Math.sqrt(variance) };
+  }
+
+  /**
+   * Analyzes hand/arm motion in the lower/mid frame and central camera/object intrusion
+   * (e.g. a phone or handheld camera held up in front of the screen).
+   */
+  function analyzeFrameMotionAndObstruction(frame) {
+    const { luma } = frame;
+    const totalPixels = FRAME_W * FRAME_H;
+
+    // Initialize resting baseline on first clear frame
+    if (!baselineLumaFrame) {
+      baselineLumaFrame = new Float32Array(luma);
+      let baseBright = 0;
+      for (let p = 0; p < totalPixels; p++) {
+        if (luma[p] > 235) baseBright++;
+      }
+      baselineBrightRatio = baseBright / totalPixels;
+    }
+
+    // 1. Hand/arm motion in lower & mid zones (y >= 35% of frame)
+    let handZonePixels = 0;
+    let handZoneMoved = 0;
+    if (prevLumaFrame) {
+      const startRow = Math.floor(FRAME_H * 0.35);
+      for (let y = startRow; y < FRAME_H; y++) {
+        for (let x = 0; x < FRAME_W; x++) {
+          const idx = y * FRAME_W + x;
+          handZonePixels++;
+          if (Math.abs(luma[idx] - prevLumaFrame[idx]) > 24) {
+            handZoneMoved++;
+          }
+        }
+      }
+    }
+    const handMotionRatio = handZonePixels > 0 ? handZoneMoved / handZonePixels : 0;
+
+    // 2. Center-screen camera/object intrusion + glare/lens flare check (x: 20%..80%, y: 15%..85%)
+    const minX = Math.floor(FRAME_W * 0.2);
+    const maxX = Math.floor(FRAME_W * 0.8);
+    const minY = Math.floor(FRAME_H * 0.15);
+    const maxY = Math.floor(FRAME_H * 0.85);
+    let centerPixels = 0;
+    let centerChanged = 0;
+    let centerBright = 0;
+    let centerEdgeCount = 0;
+
+    for (let y = minY; y < maxY; y++) {
+      for (let x = minX; x < maxX; x++) {
+        const idx = y * FRAME_W + x;
+        centerPixels++;
+        if (Math.abs(luma[idx] - baselineLumaFrame[idx]) > 34) {
+          centerChanged++;
+        }
+        if (luma[idx] > 235) {
+          centerBright++;
+        }
+        if (x + 1 < maxX && Math.abs(luma[idx] - luma[idx + 1]) > 28) {
+          centerEdgeCount++;
+        }
+      }
+    }
+
+    const centerChangeRatio = centerPixels > 0 ? centerChanged / centerPixels : 0;
+    const centerBrightRatio = centerPixels > 0 ? centerBright / centerPixels : 0;
+    const centerEdgeRatio = centerPixels > 0 ? centerEdgeCount / centerPixels : 0;
+    const brightDelta = centerBrightRatio - baselineBrightRatio;
+
+    prevLumaFrame = new Float32Array(luma);
+
+    // Slowly adapt baseline only when scene is calm (no large hand motion or intrusion)
+    if (handMotionRatio < 0.08 && centerChangeRatio < 0.22 && brightDelta < 0.05) {
+      for (let p = 0; p < totalPixels; p++) {
+        baselineLumaFrame[p] = baselineLumaFrame[p] * 0.96 + luma[p] * 0.04;
+      }
+      baselineBrightRatio = baselineBrightRatio * 0.96 + centerBrightRatio * 0.04;
+    }
+
+    return {
+      handMotionRatio,
+      centerChangeRatio,
+      brightDelta,
+      centerEdgeRatio,
+    };
   }
 
   function captureEvidenceSnapshot(videoEl) {
@@ -126,7 +221,6 @@
       await previewVideoEl.play().catch(() => {});
     }
 
-    // Begin loading TFJS + COCO-SSD in the background
     ensureObjectDetector();
     return stream;
   }
@@ -171,7 +265,6 @@
       };
     }
 
-    // Warm up object detector if not already loaded
     ensureObjectDetector();
 
     let isScanning = false;
@@ -195,8 +288,8 @@
           return;
         }
 
-        const luma = analyzeFrameLuminance(monitorVideoEl);
-        if (luma.ready && (luma.mean < 10 || luma.stdDev < 3.5)) {
+        const frame = sampleLumaFrame(monitorVideoEl);
+        if (frame && (frame.mean < 10 || frame.stdDev < 3.5)) {
           if (onStatusChange) onStatusChange("Camera Covered", "danger");
           if (onBlockChange) {
             onBlockChange(
@@ -215,30 +308,45 @@
           return;
         }
 
+        const motion = frame ? analyzeFrameMotionAndObstruction(frame) : null;
+
+        // AI Object Detection (detects phones, rear phone camera bodies, people)
         if (detectorModel && monitorVideoEl.readyState >= 2) {
           const predictions = await detectorModel.detect(monitorVideoEl);
           const phoneHit = predictions.find(
-            (p) => p.class === "cell phone" && p.score >= 0.45
+            (p) =>
+              (p.class === "cell phone" && p.score >= 0.4) ||
+              (p.class === "remote" && p.score >= 0.55)
+          );
+          const screenDeviceHit = predictions.find(
+            (p) => (p.class === "tv" || p.class === "laptop") && p.score >= 0.65
           );
           const personCount = predictions.filter(
             (p) => p.class === "person" && p.score >= 0.45
           ).length;
 
-          if (phoneHit) {
+          if (phoneHit || screenDeviceHit) {
             absentStreak = 0;
             multiPersonStreak = 0;
-            if (onStatusChange) onStatusChange("Phone Detected!", "danger");
+            cameraFrontStreak = 0;
+            const hit = phoneHit || screenDeviceHit;
+            const label =
+              hit.class === "cell phone" || hit.class === "remote"
+                ? "Phone / Camera Detected in Front of Screen"
+                : "External Screen / Device Detected";
+            if (onStatusChange) onStatusChange("Camera/Phone Detected!", "danger");
             if (onBlockChange) {
               onBlockChange(
                 true,
-                "Phone Detected",
-                "A mobile phone was detected in your camera view. Put your phone away so you cannot scan questions, then click Resume."
+                label,
+                "A phone or camera device was detected in front of the screen. Remove it immediately to continue."
               );
             }
-            if (onViolation && canTriggerViolation("phone_detected")) {
+            const evType = phoneHit ? "phone_detected" : "camera_in_front";
+            if (onViolation && canTriggerViolation(evType)) {
               onViolation(
-                "phone_detected",
-                `Phone detected in camera view (${Math.round(phoneHit.score * 100)}% confidence)`,
+                evType,
+                `${label} (${hit.class}, ${Math.round(hit.score * 100)}% confidence)`,
                 captureEvidenceSnapshot(monitorVideoEl)
               );
             }
@@ -274,19 +382,71 @@
           } else {
             absentStreak = 0;
             multiPersonStreak = 0;
-            if (onStatusChange) onStatusChange("AI Proctor Active", "ok");
-            if (onBlockChange) onBlockChange(false);
           }
-        } else {
-          if (onStatusChange) onStatusChange("Camera Active", "ok");
-          if (onBlockChange) onBlockChange(false);
         }
+
+        // Optical Camera-in-Front-of-Screen Heuristic (screen glare / close foreground obstruction)
+        if (motion) {
+          const looksLikeCameraInFront =
+            (motion.centerChangeRatio >= 0.36 && motion.centerEdgeRatio >= 0.08) ||
+            (motion.brightDelta >= 0.09 && motion.centerChangeRatio >= 0.22);
+
+          if (looksLikeCameraInFront) {
+            cameraFrontStreak++;
+          } else {
+            cameraFrontStreak = Math.max(0, cameraFrontStreak - 1);
+          }
+
+          if (cameraFrontStreak >= 2) {
+            if (onStatusChange) onStatusChange("Device in Front!", "danger");
+            if (onBlockChange) {
+              onBlockChange(
+                true,
+                "Device / Camera Detected in Front of Screen",
+                "An object or bright screen/camera glare was detected in front of your screen. Clear the view to continue."
+              );
+            }
+            if (onViolation && canTriggerViolation("camera_in_front")) {
+              onViolation(
+                "camera_in_front",
+                "Suspected camera or bright screen held in front of display",
+                captureEvidenceSnapshot(monitorVideoEl)
+              );
+            }
+            return;
+          }
+
+          // Hand Movement Detection (hand/arm raised or rapid sustained motion in hand zone)
+          if (motion.handMotionRatio >= 0.18) {
+            handMotionStreak++;
+          } else {
+            handMotionStreak = Math.max(0, handMotionStreak - 1);
+          }
+
+          if (motion.handMotionRatio >= 0.28 || handMotionStreak >= 2) {
+            if (onStatusChange) onStatusChange("Hand Motion Alert", "warning");
+            if (onViolation && canTriggerViolation("hand_movement")) {
+              onViolation(
+                "hand_movement",
+                `Suspicious hand movement detected (${Math.round(motion.handMotionRatio * 100)}% motion)`,
+                captureEvidenceSnapshot(monitorVideoEl)
+              );
+            }
+            handMotionStreak = 0;
+            return;
+          }
+        }
+
+        if (onStatusChange) {
+          onStatusChange(detectorModel ? "AI Proctor Active" : "Camera Proctor Active", "ok");
+        }
+        if (onBlockChange) onBlockChange(false);
       } catch {
-        // Ignore transient frame inference errors
+        // Ignore transient inference errors
       } finally {
         isScanning = false;
       }
-    }, 1500);
+    }, SCAN_INTERVAL_MS);
   }
 
   function stopMonitoring() {
@@ -294,8 +454,13 @@
       clearInterval(monitorTimer);
       monitorTimer = null;
     }
+    prevLumaFrame = null;
+    baselineLumaFrame = null;
+    baselineBrightRatio = 0;
     absentStreak = 0;
     multiPersonStreak = 0;
+    handMotionStreak = 0;
+    cameraFrontStreak = 0;
   }
 
   function stop() {
