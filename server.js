@@ -172,6 +172,91 @@ app.patch("/api/toggleLive/:id", requireAdmin, async (req, res) => {
   }
 });
 
+// Admin: edit test metadata by ID
+app.patch("/api/updateTest/:id", requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const test = await Exam.findById(id);
+    if (!test) {
+      return res.status(404).json({ success: false, error: "Test not found" });
+    }
+
+    const {
+      name,
+      description,
+      uniqueCode,
+      overallDuration,
+      perQuestionDuration,
+      cheatCount,
+      AllowingKeyboard,
+      Rules,
+      isLive,
+    } = req.body || {};
+
+    if (typeof name !== "string" || !name.trim()) {
+      return res.status(400).json({ success: false, error: "Test name is required." });
+    }
+    if (typeof uniqueCode !== "string" || !uniqueCode.trim()) {
+      return res.status(400).json({ success: false, error: "Unique access code is required." });
+    }
+
+    const parsedCheat =
+      cheatCount !== undefined && cheatCount !== "" && cheatCount !== null
+        ? Number(cheatCount)
+        : 0;
+    if (!Number.isInteger(parsedCheat) || parsedCheat < 0) {
+      return res
+        .status(400)
+        .json({ success: false, error: "Cheat count must be a non-negative integer." });
+    }
+
+    const hasOverall =
+      overallDuration !== undefined && overallDuration !== null && overallDuration !== "";
+    const hasPerQ =
+      perQuestionDuration !== undefined &&
+      perQuestionDuration !== null &&
+      perQuestionDuration !== "";
+
+    let nextOverall = null;
+    let nextPerQ = null;
+    if (hasOverall) {
+      nextOverall = Number(overallDuration);
+      if (!Number.isInteger(nextOverall) || nextOverall <= 0) {
+        return res
+          .status(400)
+          .json({ success: false, error: "Overall duration must be a positive number." });
+      }
+    } else if (hasPerQ) {
+      nextPerQ = Number(perQuestionDuration);
+      if (!Number.isInteger(nextPerQ) || nextPerQ <= 0) {
+        return res
+          .status(400)
+          .json({ success: false, error: "Per-question duration must be a positive number." });
+      }
+    }
+
+    test.name = name.trim();
+    test.description = typeof description === "string" ? description.trim() : "";
+    test.uniqueCode = uniqueCode.trim();
+    test.overallDuration = nextOverall;
+    test.perQuestionDuration = nextPerQ;
+    test.cheatCount = parsedCheat;
+    test.AllowingKeyboard = Boolean(AllowingKeyboard === true || AllowingKeyboard === "true" || AllowingKeyboard === "yes");
+    test.Rules = typeof Rules === "string" ? Rules.trim() : "";
+    if (typeof isLive === "boolean") {
+      test.isLive = isLive;
+    }
+
+    await test.save();
+    return res.json({ success: true, test });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ success: false, error: "Test not found" });
+    }
+    return res.status(500).json({ success: false, error: "Failed to update test." });
+  }
+});
+
 // Health check endpoint
 app.get("/api/health", (req, res) => {
   res.json({

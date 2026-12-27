@@ -149,12 +149,17 @@
               </div>
               <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <a class="btn btn-sm btn-secondary" href="/dashboard/results.html?test=${encodeURIComponent(test.name)}">Results</a>
+                <button type="button" class="btn btn-sm btn-secondary btn-edit">Edit</button>
                 <button type="button" class="btn btn-sm ${test.isLive ? "btn-secondary" : "btn-success"} btn-toggle" style="flex:1;">
                   ${test.isLive ? "Pause Test" : "Go Live"}
                 </button>
                 <button type="button" class="btn btn-sm btn-danger btn-delete">Delete</button>
               </div>
             `;
+
+            card.querySelector(".btn-edit").addEventListener("click", () => {
+              openEditModal(test);
+            });
 
             card.querySelector(".btn-delete").addEventListener("click", async () => {
               if (!confirm(`Delete "${test.name}"?`)) return;
@@ -210,6 +215,214 @@
       }
 
       document.addEventListener("DOMContentLoaded", loadTests);
+    </script>
+
+    <!-- Edit Test Modal -->
+    <div id="edit-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+      <div class="modal-panel" style="max-width: 620px">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px">
+          <div>
+            <h2 id="edit-modal-title" style="margin: 0 0 2px; font-size: 1.3rem">Edit Test Information</h2>
+            <p style="margin: 0; font-size: 0.86rem; color: var(--text-subtle)">Update quiz details, timer, access code, and rules.</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="close-edit-btn">Close</button>
+        </div>
+
+        <div id="edit-alert" class="alert"></div>
+
+        <form id="edit-test-form">
+          <input type="hidden" id="edit-test-id" />
+
+          <div class="field">
+            <label class="field-label" for="edit-name">Test Name *</label>
+            <input class="input" id="edit-name" type="text" required />
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="edit-description">Description</label>
+            <textarea class="textarea" id="edit-description" rows="2"></textarea>
+          </div>
+
+          <div class="card-subtle field" style="padding: 14px 16px">
+            <label class="field-label">Timer Mode</label>
+            <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 10px">
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.9rem">
+                <input type="radio" name="edit-timer-type" value="overall" checked />
+                Overall (minutes)
+              </label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.9rem">
+                <input type="radio" name="edit-timer-type" value="per-question" />
+                Per Question (seconds)
+              </label>
+              <label style="display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.9rem">
+                <input type="radio" name="edit-timer-type" value="untimed" />
+                Untimed
+              </label>
+            </div>
+            <div id="edit-timer-value-wrap">
+              <label class="field-label" id="edit-timer-label" for="edit-timer-value">Duration (minutes) *</label>
+              <input class="input" id="edit-timer-value" type="number" min="1" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="edit-unique-code">Unique Access Code *</label>
+              <input class="input" id="edit-unique-code" type="text" required />
+            </div>
+            <div class="field">
+              <label class="field-label" for="edit-cheat-count">Max Allowed Cheat Count *</label>
+              <input class="input" id="edit-cheat-count" type="number" min="0" required />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="edit-allow-keyboard">Allow Keyboard?</label>
+              <select class="select" id="edit-allow-keyboard">
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="edit-is-live">Status</label>
+              <select class="select" id="edit-is-live">
+                <option value="true">Live</option>
+                <option value="false">Paused</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="edit-rules">Rules</label>
+            <textarea class="textarea" id="edit-rules" rows="2"></textarea>
+          </div>
+
+          <div style="display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; margin-top: 18px">
+            <button type="button" class="btn btn-secondary" id="cancel-edit-btn">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="save-edit-btn">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script>
+      const editModal = document.getElementById("edit-modal");
+      const editForm = document.getElementById("edit-test-form");
+      const editAlert = document.getElementById("edit-alert");
+
+      function syncEditTimerUI() {
+        const mode = document.querySelector('input[name="edit-timer-type"]:checked').value;
+        const wrap = document.getElementById("edit-timer-value-wrap");
+        const label = document.getElementById("edit-timer-label");
+        const input = document.getElementById("edit-timer-value");
+        if (mode === "untimed") {
+          wrap.style.display = "none";
+          input.required = false;
+          input.value = "";
+        } else {
+          wrap.style.display = "block";
+          input.required = true;
+          label.textContent = mode === "overall" ? "Duration (minutes) *" : "Seconds Per Question *";
+        }
+      }
+
+      document.querySelectorAll('input[name="edit-timer-type"]').forEach((el) => {
+        el.addEventListener("change", syncEditTimerUI);
+      });
+
+      function openEditModal(test) {
+        editAlert.className = "alert";
+        document.getElementById("edit-test-id").value = test._id;
+        document.getElementById("edit-name").value = test.name || "";
+        document.getElementById("edit-description").value = test.description || "";
+        document.getElementById("edit-unique-code").value = test.uniqueCode || "";
+        document.getElementById("edit-cheat-count").value = test.cheatCount ?? 0;
+        document.getElementById("edit-allow-keyboard").value = test.AllowingKeyboard ? "yes" : "no";
+        document.getElementById("edit-is-live").value = test.isLive ? "true" : "false";
+        document.getElementById("edit-rules").value = test.Rules || "";
+
+        if (test.perQuestionDuration) {
+          document.querySelector('input[name="edit-timer-type"][value="per-question"]').checked = true;
+          document.getElementById("edit-timer-value").value = test.perQuestionDuration;
+        } else if (test.overallDuration) {
+          document.querySelector('input[name="edit-timer-type"][value="overall"]').checked = true;
+          document.getElementById("edit-timer-value").value = test.overallDuration;
+        } else {
+          document.querySelector('input[name="edit-timer-type"][value="untimed"]').checked = true;
+          document.getElementById("edit-timer-value").value = "";
+        }
+        syncEditTimerUI();
+        editModal.classList.add("open");
+      }
+
+      function closeEditModal() {
+        editModal.classList.remove("open");
+      }
+
+      document.getElementById("close-edit-btn").addEventListener("click", closeEditModal);
+      document.getElementById("cancel-edit-btn").addEventListener("click", closeEditModal);
+      editModal.addEventListener("click", (e) => {
+        if (e.target === editModal) closeEditModal();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeEditModal();
+      });
+
+      editForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        editAlert.className = "alert";
+        const id = document.getElementById("edit-test-id").value;
+        const mode = document.querySelector('input[name="edit-timer-type"]:checked').value;
+        const timerVal = parseInt(document.getElementById("edit-timer-value").value, 10);
+
+        const payload = {
+          name: document.getElementById("edit-name").value.trim(),
+          description: document.getElementById("edit-description").value.trim(),
+          uniqueCode: document.getElementById("edit-unique-code").value.trim(),
+          cheatCount: parseInt(document.getElementById("edit-cheat-count").value, 10),
+          AllowingKeyboard: document.getElementById("edit-allow-keyboard").value === "yes",
+          isLive: document.getElementById("edit-is-live").value === "true",
+          Rules: document.getElementById("edit-rules").value.trim(),
+          overallDuration: mode === "overall" ? timerVal : null,
+          perQuestionDuration: mode === "per-question" ? timerVal : null,
+        };
+
+        const saveBtn = document.getElementById("save-edit-btn");
+        saveBtn.disabled = true;
+        saveBtn.textContent = "Saving...";
+
+        try {
+          const res = await fetch(`/api/updateTest/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(payload),
+          });
+          if (res.status === 401) {
+            redirectToLogin();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            editAlert.textContent = data.error || "Failed to update test.";
+            editAlert.className = "alert show alert-error";
+            return;
+          }
+          closeEditModal();
+          alertBox.textContent = `Updated "${payload.name}" successfully.`;
+          alertBox.className = "alert show alert-success";
+          await loadTests();
+        } catch {
+          editAlert.textContent = "Network error while saving changes.";
+          editAlert.className = "alert show alert-error";
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "Save Changes";
+        }
+      });
     </script>
   </body>
 </html>

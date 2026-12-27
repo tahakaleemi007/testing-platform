@@ -56,6 +56,7 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
   const origUserFindOne = User.findOne;
   const origExamFindOne = Exam.findOne;
   const origExamFind = Exam.find;
+  const origExamFindById = Exam.findById;
 
   before(async () => {
     await new Promise((resolve) => {
@@ -71,6 +72,7 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
     User.findOne = origUserFindOne;
     Exam.findOne = origExamFindOne;
     Exam.find = origExamFind;
+    Exam.findById = origExamFindById;
     await new Promise((resolve) => server.close(resolve));
     await mongoose.disconnect().catch(() => {});
   });
@@ -83,6 +85,7 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
     const checks = [
       ["POST", "/api/uploadTest"],
       ["POST", "/api/getAllTests"],
+      ["PATCH", "/api/updateTest/507f1f77bcf86cd799439011"],
       ["DELETE", "/api/deleteTest/507f1f77bcf86cd799439011"],
       ["PATCH", "/api/toggleLive/507f1f77bcf86cd799439011"],
       ["GET", "/api/exam/admin"],
@@ -226,5 +229,63 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
 
     const graded = scoreExamSubmission(bank, [["b"], ["c", "a"]]);
     assert.deepEqual(graded, { correctAnswers: 2, scorePercentage: 100, totalQuestions: 2 });
+  });
+
+  it("updates test metadata via PATCH /api/updateTest/:id with validation", async () => {
+    const adminToken = jwt.sign(
+      { id: "admin-1", username: "admin", role: "admin" },
+      getJwtSecret(),
+      { expiresIn: "8h" }
+    );
+    const mockExam = {
+      _id: "507f1f77bcf86cd799439011",
+      name: "Old Name",
+      description: "Old desc",
+      uniqueCode: "OLD123",
+      overallDuration: 15,
+      perQuestionDuration: null,
+      cheatCount: 3,
+      AllowingKeyboard: false,
+      Rules: "",
+      isLive: true,
+      async save() { return this; },
+    };
+    Exam.findById = async (id) => (id === mockExam._id ? mockExam : null);
+
+    const badRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { name: "", uniqueCode: "NEW123" },
+    });
+    assert.equal(badRes.status, 400);
+
+    const notFoundRes = await request("PATCH", "/api/updateTest/507f1f77bcf86cd799439099", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { name: "New Name", uniqueCode: "NEW123" },
+    });
+    assert.equal(notFoundRes.status, 404);
+
+    const okRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        name: "Updated Quiz",
+        description: "Updated desc",
+        uniqueCode: "NEW2026",
+        overallDuration: null,
+        perQuestionDuration: 45,
+        cheatCount: 5,
+        AllowingKeyboard: true,
+        Rules: "Stay focused",
+        isLive: false,
+      },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.json.success, true);
+    assert.equal(mockExam.name, "Updated Quiz");
+    assert.equal(mockExam.uniqueCode, "NEW2026");
+    assert.equal(mockExam.overallDuration, null);
+    assert.equal(mockExam.perQuestionDuration, 45);
+    assert.equal(mockExam.cheatCount, 5);
+    assert.equal(mockExam.AllowingKeyboard, true);
+    assert.equal(mockExam.isLive, false);
   });
 });
