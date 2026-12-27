@@ -144,15 +144,11 @@
                 <div style="font-size:0.82rem; color:var(--text-subtle); display:grid; gap:4px;">
                   <div>Access Code: <strong>${escapeHtml(test.uniqueCode || "N/A")}</strong></div>
                   <div>Max Cheat Limit: <strong>${test.cheatCount ?? 0}</strong> · Keyboard: <strong>${test.AllowingKeyboard ? "Yes" : "No"}</strong></div>
-                  <div>Camera Proctoring: <strong class="camera-status-text">${test.requireCamera !== false ? "Required (AI)" : "Off"}</strong></div>
                   <div>Created: ${new Date(test.date).toLocaleDateString()}</div>
                 </div>
               </div>
               <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <a class="btn btn-sm btn-secondary" href="/dashboard/results.html?test=${encodeURIComponent(test.name)}">Results</a>
-                <button type="button" class="btn btn-sm btn-secondary btn-camera-toggle">
-                  ${test.requireCamera !== false ? "Camera: On" : "Camera: Off"}
-                </button>
                 <button type="button" class="btn btn-sm ${test.isLive ? "btn-secondary" : "btn-success"} btn-toggle" style="flex:1;">
                   ${test.isLive ? "Pause Test" : "Go Live"}
                 </button>
@@ -175,29 +171,6 @@
                 card.remove();
               } else {
                 alertBox.textContent = "Failed to delete test.";
-                alertBox.className = "alert show alert-error";
-              }
-            });
-
-            card.querySelector(".btn-camera-toggle").addEventListener("click", async () => {
-              const camRes = await fetch(`/api/toggleCamera/${test._id}`, {
-                method: "PATCH",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${token}`,
-                },
-              });
-              if (camRes.status === 401) {
-                redirectToLogin();
-                return;
-              }
-              const result = await camRes.json();
-              if (result.success) {
-                test.requireCamera = result.requireCamera;
-                card.querySelector(".camera-status-text").textContent = test.requireCamera ? "Required (AI)" : "Off";
-                card.querySelector(".btn-camera-toggle").textContent = test.requireCamera ? "Camera: On" : "Camera: Off";
-              } else {
-                alertBox.textContent = "Failed to update camera setting.";
                 alertBox.className = "alert show alert-error";
               }
             });

@@ -4,17 +4,12 @@ const cheatEventSchema = new mongoose.Schema({
   studentResponseId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'StudentResponse',
-    required: false,
-  },
-  attemptId: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'AttemptSession',
-    required: false,
+    required: true,
   },
   examId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Exam',
-    required: false,
+    required: true,
   },
   studentEmail: {
     type: String,
@@ -32,14 +27,6 @@ const cheatEventSchema = new mongoose.Schema({
       'keyboard_shortcut',
       'dev_tools_open',
       'fullscreen_exit',
-      'camera_denied',
-      'camera_lost',
-      'camera_covered',
-      'camera_in_front',
-      'hand_movement',
-      'phone_detected',
-      'candidate_absent',
-      'multiple_persons',
       'suspicious_activity',
       'other'
     ],
@@ -50,9 +37,6 @@ const cheatEventSchema = new mongoose.Schema({
   },
   questionIndex: {
     type: Number, // Which question was active when cheating occurred
-  },
-  evidenceSnapshot: {
-    type: String, // Optional small compressed JPEG data URL captured on violation
   },
   timestamp: {
     type: Date,
@@ -77,7 +61,6 @@ const cheatEventSchema = new mongoose.Schema({
 
 // Indexes for better performance
 cheatEventSchema.index({ studentResponseId: 1 });
-cheatEventSchema.index({ attemptId: 1 });
 cheatEventSchema.index({ examId: 1, studentEmail: 1 });
 cheatEventSchema.index({ timestamp: -1 });
 cheatEventSchema.index({ severity: 1 });

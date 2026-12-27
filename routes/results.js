@@ -80,22 +80,6 @@ router.get("/:id", async (req, res) => {
 
     const { examMap } = await buildExamMap(req.admin.username);
     const attempt = normalizeAttemptRecord(doc, examMap);
-
-    let cheatEvents = [];
-    try {
-      const filter = doc.examId && doc.email
-        ? { examId: doc.examId, studentEmail: String(doc.email).trim().toLowerCase() }
-        : { studentEmail: String(doc.email || "").trim().toLowerCase() };
-      const found = await CheatEvent.find(filter);
-      if (Array.isArray(found)) {
-        cheatEvents = found
-          .map((e) => (typeof e.toObject === "function" ? e.toObject() : e))
-          .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0))
-          .slice(0, 50);
-      }
-    } catch {}
-
-    attempt.cheatEvents = cheatEvents;
     return res.json({ attempt });
   } catch (err) {
     if (err.name === "CastError") {

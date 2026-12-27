@@ -57,7 +57,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     const rules = document.getElementById("test-rules").value.trim();
     const cheatCount = parseInt(form.querySelector('input[name="cheat-count"]').value, 10);
     const allowKeyboardValue = document.getElementById("allow-keyboard").value;
-    const requireCameraValue = document.getElementById("require-camera")?.value || "no";
 
     if (!name) return showAlert("Please enter a test name.");
     if (!uniqueCode) return showAlert("Please enter a unique access code.");
@@ -101,7 +100,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     uploadData.append("Rules", rules);
     uploadData.append("cheatCount", cheatCount);
     uploadData.append("AllowingKeyboard", allowKeyboardValue === "yes");
-    uploadData.append("requireCamera", requireCameraValue === "yes");
     uploadData.append("uniqueCode", uniqueCode);
 
     try {

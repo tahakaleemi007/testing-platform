@@ -54,8 +54,7 @@ function flushActiveQuestionTime(session, now = new Date()) {
 // Start or resume an active student attempt session
 router.post("/start", async (req, res) => {
   try {
-    const { name, candidateId, branch, year, email, uniqueCode, examName, cameraActive } =
-      req.body || {};
+    const { name, candidateId, branch, year, email, uniqueCode, examName } = req.body || {};
 
     if (!name || !branch || !year || !email || !uniqueCode || !examName) {
       return res.status(400).json({ error: "Missing required fields." });
@@ -74,11 +73,6 @@ router.post("/start", async (req, res) => {
     }
     if (exam.uniqueCode && String(uniqueCode).trim() !== exam.uniqueCode) {
       return res.status(403).json({ error: "Invalid unique access code." });
-    }
-    if (exam.requireCamera !== false && cameraActive !== true) {
-      return res.status(403).json({
-        error: "Camera access is required to start this proctored test.",
-      });
     }
 
     const questions = normalizeQuestions(exam.json);
