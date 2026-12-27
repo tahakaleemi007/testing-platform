@@ -70,6 +70,73 @@ router.delete("/", async (req, res) => {
   }
 });
 
+// List active in-progress attempts ("who is attempting right now")
+router.get("/live", async (req, res) => {
+  try {
+    const testFilter =
+      typeof req.query.test === "string" ? req.query.test.trim().toLowerCase() : "";
+
+    const rawSessions = await AttemptSession.find({ status: "in_progress" });
+    const list = Array.isArray(rawSessions) ? rawSessions : [];
+    const nowMs = Date.now();
+
+    const activeAttempts = list
+      .filter((s) => s && s.status === "in_progress")
+      .filter((s) => {
+        if (!testFilter) return true;
+        return String(s.examName || "").trim().toLowerCase() === testFilter;
+      })
+      .map((s) => {
+        const doc = typeof s.toObject === "function" ? s.toObject() : s;
+        const answers = Array.isArray(doc.answers) ? doc.answers : [];
+        const totalQuestions = Array.isArray(doc.questionTimeMs)
+          ? doc.questionTimeMs.length
+          : answers.length;
+        const answeredCount = answers.filter(
+          (a) => Array.isArray(a) && a.length > 0
+        ).length;
+        const startedAtMs = doc.startedAt ? new Date(doc.startedAt).getTime() : nowMs;
+        const lastSavedMs = doc.lastSavedAt
+          ? new Date(doc.lastSavedAt).getTime()
+          : startedAtMs;
+        const elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1000));
+        const lastActiveSecondsAgo = Math.max(0, Math.round((nowMs - lastSavedMs) / 1000));
+
+        return {
+          _id: String(doc._id || ""),
+          name: doc.name || "Unknown",
+          candidateId: doc.candidateId || "",
+          email: doc.email || "",
+          branch: doc.branch || "",
+          year: doc.year ?? null,
+          examName: doc.examName || "Unknown Test",
+          startedAt: doc.startedAt || null,
+          lastSavedAt: doc.lastSavedAt || doc.startedAt || null,
+          elapsedSeconds,
+          lastActiveSecondsAgo,
+          isActiveRecently: lastActiveSecondsAgo <= 45,
+          currentQuestion: (Number.isInteger(doc.activeQuestionIndex) ? doc.activeQuestionIndex : 0) + 1,
+          answeredCount,
+          totalQuestions,
+          cheatCount: doc.cheatCount ?? 0,
+        };
+      })
+      .sort((a, b) => {
+        const aTime = a.lastSavedAt ? new Date(a.lastSavedAt).getTime() : 0;
+        const bTime = b.lastSavedAt ? new Date(b.lastSavedAt).getTime() : 0;
+        return bTime - aTime;
+      });
+
+    return res.json({
+      count: activeAttempts.length,
+      activeAttempts,
+    });
+  } catch (err) {
+    console.error("Live attempts error:", err.message);
+    return res.status(500).json({ error: "Failed to fetch live attempts." });
+  }
+});
+
 // Get full question-by-question details for a single attempt
 router.get("/:id", async (req, res) => {
   try {

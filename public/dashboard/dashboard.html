@@ -29,6 +29,7 @@
             <p class="page-subtitle" style="margin: 0">Manage live availability and inspect test configurations.</p>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <a class="btn btn-secondary btn-sm" id="live-monitor-link" href="/dashboard/results.html#live-attempts">Live Attempts</a>
             <a class="btn btn-primary btn-sm" href="/dashboard/results.html">View Test Results</a>
             <a class="btn btn-secondary btn-sm" href="/search/search.html">Preview Student View</a>
           </div>
@@ -209,6 +210,21 @@
 
             testList.appendChild(card);
           });
+
+          try {
+            const liveRes = await fetch("/api/results/live", {
+              headers: { Authorization: `Bearer ${token}` },
+            });
+            if (liveRes.ok) {
+              const liveData = await liveRes.json();
+              const liveLink = document.getElementById("live-monitor-link");
+              if (liveLink) {
+                const count = liveData.count ?? 0;
+                liveLink.textContent = count > 0 ? `Live Now (${count})` : "Live Attempts (0)";
+                if (count > 0) liveLink.className = "btn btn-success btn-sm";
+              }
+            }
+          } catch {}
         } catch (err) {
           testList.innerHTML = `<p style="color:var(--danger); margin:0;">Failed to load tests. Check MongoDB connection.</p>`;
         }

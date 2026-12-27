@@ -70,6 +70,7 @@ const state = {
 
 let searchDebounce = null;
 let activeDetailAttemptId = null;
+let livePollTimer = null;
 
 function showAlert(msg, type = "error") {
   const box = document.getElementById("results-alert");
@@ -188,6 +189,101 @@ function renderTable(attempts, pagination) {
     `Page ${state.page} of ${state.totalPages} (${pagination?.totalCount ?? attempts.length} total attempts)`;
   document.getElementById("prev-page-btn").disabled = state.page <= 1;
   document.getElementById("next-page-btn").disabled = state.page >= state.totalPages;
+}
+
+function formatAgo(secondsAgo) {
+  const s = Math.max(0, Math.round(Number(secondsAgo) || 0));
+  if (s < 5) return "Just now";
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  return `${Math.floor(m / 60)}h ago`;
+}
+
+function renderLiveAttempts(activeAttempts) {
+  const loadingEl = document.getElementById("live-loading");
+  const emptyEl = document.getElementById("live-empty");
+  const wrapEl = document.getElementById("live-table-wrap");
+  const tbody = document.getElementById("live-tbody");
+  const badge = document.getElementById("live-count-badge");
+
+  if (!loadingEl || !emptyEl || !wrapEl || !tbody) return;
+  loadingEl.style.display = "none";
+
+  const list = Array.isArray(activeAttempts) ? activeAttempts : [];
+  if (badge) {
+    badge.textContent = `${list.length} Active`;
+    badge.className = `badge ${list.length > 0 ? "badge-green" : "badge-blue"}`;
+  }
+
+  if (list.length === 0) {
+    wrapEl.style.display = "none";
+    emptyEl.style.display = "block";
+    return;
+  }
+
+  emptyEl.style.display = "none";
+  wrapEl.style.display = "block";
+  tbody.innerHTML = "";
+
+  list.forEach((item) => {
+    const tr = document.createElement("tr");
+    tr.style.cursor = "default";
+    const idSub = item.candidateId
+      ? `${escapeHtml(item.email)} · ID: ${escapeHtml(item.candidateId)}`
+      : escapeHtml(item.email);
+    const metaSub = [item.branch, item.year ? `Year ${item.year}` : ""].filter(Boolean).join(" · ");
+    const statusBadge = item.isActiveRecently
+      ? '<span class="badge badge-green">Online</span>'
+      : '<span class="badge badge-amber">Idle</span>';
+    const cheatBadgeClass = (item.cheatCount || 0) > 0 ? "badge-red" : "badge-blue";
+
+    tr.innerHTML = `
+      <td>
+        <div style="font-weight: 600; color: var(--text)">${escapeHtml(item.name)}</div>
+        <div style="font-size: 0.78rem; color: var(--text-subtle)">${idSub}</div>
+        ${metaSub ? `<div style="font-size: 0.75rem; color: var(--text-subtle)">${escapeHtml(metaSub)}</div>` : ""}
+      </td>
+      <td>${escapeHtml(item.examName)}</td>
+      <td>${statusBadge}</td>
+      <td>
+        <div class="mono" style="font-weight: 600">Q${item.currentQuestion} / ${item.totalQuestions}</div>
+        <div style="font-size: 0.78rem; color: var(--text-subtle)">${item.answeredCount} answered</div>
+      </td>
+      <td class="mono" style="white-space: nowrap">${formatDuration(item.elapsedSeconds)}</td>
+      <td><span class="badge ${cheatBadgeClass}">${item.cheatCount ?? 0}</span></td>
+      <td style="white-space: nowrap; font-size: 0.84rem; color: var(--text-muted)">${escapeHtml(formatAgo(item.lastActiveSecondsAgo))}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function fetchLiveAttempts() {
+  const token = getToken();
+  if (!token) return;
+  try {
+    const params = new URLSearchParams();
+    if (state.test) params.set("test", state.test);
+    const qs = params.toString();
+    const res = await fetch(`/api/results/live${qs ? `?${qs}` : ""}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      redirectToLogin();
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      renderLiveAttempts(data.activeAttempts);
+    }
+  } catch {}
+}
+
+function startLivePolling() {
+  if (livePollTimer) clearInterval(livePollTimer);
+  const toggle = document.getElementById("live-auto-refresh");
+  if (!toggle || !toggle.checked) return;
+  livePollTimer = setInterval(fetchLiveAttempts, 5000);
 }
 
 async function fetchResults() {
@@ -408,7 +504,7 @@ async function deleteAllRecords() {
       throw new Error(data.error || "Failed to delete records.");
     }
     state.page = 1;
-    await fetchResults();
+    await Promise.all([fetchResults(), fetchLiveAttempts()]);
     showAlert(
       `Deleted ${data.deletedResponses ?? 0} attempt record(s) and ${data.deletedSessions ?? 0} session(s).`,
       "success"
@@ -489,6 +585,7 @@ function bindFilterListeners() {
     state.test = e.target.value;
     state.page = 1;
     fetchResults();
+    fetchLiveAttempts();
   });
 
   document.getElementById("filter-date-from").addEventListener("change", (e) => {
@@ -534,7 +631,20 @@ function bindFilterListeners() {
 
   document.getElementById("clear-filters-btn").addEventListener("click", clearFilters);
   document.getElementById("empty-clear-btn").addEventListener("click", clearFilters);
-  document.getElementById("refresh-btn").addEventListener("click", fetchResults);
+  document.getElementById("refresh-btn").addEventListener("click", () => {
+    fetchResults();
+    fetchLiveAttempts();
+  });
+  document.getElementById("live-refresh-btn")?.addEventListener("click", fetchLiveAttempts);
+  document.getElementById("live-auto-refresh")?.addEventListener("change", (e) => {
+    if (e.target.checked) {
+      fetchLiveAttempts();
+      startLivePolling();
+    } else if (livePollTimer) {
+      clearInterval(livePollTimer);
+      livePollTimer = null;
+    }
+  });
   document.getElementById("delete-all-btn").addEventListener("click", deleteAllRecords);
   document.getElementById("delete-attempt-btn").addEventListener("click", deleteSingleAttempt);
 
@@ -592,4 +702,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   bindFilterListeners();
   fetchResults();
+  fetchLiveAttempts();
+  startLivePolling();
 });

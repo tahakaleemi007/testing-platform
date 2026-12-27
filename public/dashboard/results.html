@@ -22,6 +22,53 @@
         </nav>
       </header>
 
+      <!-- Live Attempts Monitor -->
+      <section class="card" id="live-attempts" style="margin-bottom: 24px">
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px">
+          <div>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px">
+              <h2 style="margin: 0; font-size: 1.35rem">Live Attempts Now</h2>
+              <span id="live-count-badge" class="badge badge-green">0 Active</span>
+            </div>
+            <p style="margin: 0; color: var(--text-muted); font-size: 0.9rem">
+              Watch candidates currently taking a test, their current question, and progress in real time.
+            </p>
+          </div>
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--text-muted); cursor: pointer">
+              <input type="checkbox" id="live-auto-refresh" checked />
+              Auto-refresh (5s)
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" id="live-refresh-btn">Refresh Live</button>
+          </div>
+        </div>
+
+        <div id="live-loading" class="card-subtle" style="text-align: center; padding: 20px; color: var(--text-subtle)">
+          Checking active attempts...
+        </div>
+
+        <div id="live-empty" class="card-subtle" style="display: none; text-align: center; padding: 20px; color: var(--text-muted)">
+          No candidates are currently attempting a test.
+        </div>
+
+        <div id="live-table-wrap" class="table-wrap" style="display: none">
+          <table class="results-table" style="min-width: 720px">
+            <thead>
+              <tr>
+                <th>Candidate</th>
+                <th>Test</th>
+                <th>Status</th>
+                <th>Progress</th>
+                <th>Elapsed</th>
+                <th>Cheats</th>
+                <th>Last Activity</th>
+              </tr>
+            </thead>
+            <tbody id="live-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="card">
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 20px">
           <div>

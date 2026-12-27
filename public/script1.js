@@ -16,6 +16,7 @@ let activeAttemptId = null;
 let activeAttemptToken = null;
 let antiCheatInitialized = false;
 let progressSyncTimer = null;
+let heartbeatInterval = null;
 
 const warningSound = new Audio(
   "https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg"
@@ -129,6 +130,11 @@ function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSecon
   showQuestion();
   setupAntiCheat();
   requestFullscreen().catch(() => {});
+
+  if (heartbeatInterval) clearInterval(heartbeatInterval);
+  heartbeatInterval = setInterval(() => {
+    syncProgressToServer();
+  }, 15000);
 
   const timerLabel = document.getElementById("timer-label");
   if (perQuestionDuration) {
@@ -468,6 +474,10 @@ async function submitAnswers(reason = "Manual submission") {
   isLocked = true;
   clearInterval(timerInterval);
   if (progressSyncTimer) clearTimeout(progressSyncTimer);
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
   getUserAnswer();
 
   const name = document.getElementById("name").value.trim();

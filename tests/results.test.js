@@ -58,6 +58,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
   const origExamFindById = Exam.findById;
   const origExamFind = Exam.find;
   const origSessionFindOne = AttemptSession.findOne;
+  const origSessionFind = AttemptSession.find;
   const origSessionFindById = AttemptSession.findById;
   const origSessionSave = AttemptSession.prototype.save;
   const origRespFind = StudentResponse.find;
@@ -102,6 +103,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     Exam.findById = origExamFindById;
     Exam.find = origExamFind;
     AttemptSession.findOne = origSessionFindOne;
+    AttemptSession.find = origSessionFind;
     AttemptSession.findById = origSessionFindById;
     AttemptSession.prototype.save = origSessionSave;
     StudentResponse.find = origRespFind;
@@ -123,6 +125,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     Exam.find = async () => [sampleExam];
 
     AttemptSession.findOne = async () => null;
+    AttemptSession.find = async () => Array.from(sessionsStore.values());
     AttemptSession.findById = async (id) => sessionsStore.get(String(id)) || null;
     AttemptSession.prototype.save = async function () {
       if (!this._id) this._id = `sess-${sessionsStore.size + 1}`;
@@ -474,5 +477,52 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     assert.equal(delAll.json.deletedSessions, 1);
     assert.equal(responsesStore.size, 0);
     assert.equal(sessionsStore.size, 0);
+  });
+
+  it("lists currently active in-progress attempts via GET /api/results/live without exposing tokens", async () => {
+    const unauth = await requestJson("GET", "/api/results/live");
+    assert.equal(unauth.status, 401);
+
+    sessionsStore.set("live-1", {
+      _id: "live-1",
+      attemptToken: "secret-token-123",
+      name: "Live Student",
+      candidateId: "ID-555",
+      email: "live@example.com",
+      branch: "CSE",
+      year: 3,
+      examName: "Sample Science Quiz",
+      startedAt: new Date(Date.now() - 30_000),
+      lastSavedAt: new Date(Date.now() - 5_000),
+      activeQuestionIndex: 1,
+      questionTimeMs: [15000, 15000, 0],
+      answers: [["b"], [], []],
+      cheatCount: 1,
+      status: "in_progress",
+    });
+
+    sessionsStore.set("done-1", {
+      _id: "done-1",
+      attemptToken: "secret-token-456",
+      name: "Finished Student",
+      email: "done@example.com",
+      examName: "Sample Science Quiz",
+      status: "submitted",
+    });
+
+    const adminToken = makeAdminToken();
+    const res = await requestJson("GET", "/api/results/live", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.count, 1);
+    assert.equal(res.json.activeAttempts.length, 1);
+    assert.equal(res.json.activeAttempts[0].name, "Live Student");
+    assert.equal(res.json.activeAttempts[0].currentQuestion, 2);
+    assert.equal(res.json.activeAttempts[0].answeredCount, 1);
+    assert.equal(res.json.activeAttempts[0].totalQuestions, 3);
+    assert.equal(res.json.activeAttempts[0].isActiveRecently, true);
+    assert.equal(res.json.activeAttempts[0].attemptToken, undefined);
+    assert.equal(res.text.includes("secret-token-123"), false);
   });
 });
