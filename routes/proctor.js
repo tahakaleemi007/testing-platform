@@ -977,7 +977,7 @@ router.get("/sessions/:attemptId/signal", async (req, res) => {
 // Admin request to start/stop HTTP continuous MediaRecorder video relay when WebRTC P2P is blocked
 router.post("/sessions/:attemptId/video-mode", async (req, res) => {
   try {
-    const { enabled = true, streamId } = req.body || {};
+    const { enabled = true, streamId, forceRestart = false } = req.body || {};
     const now = new Date();
     if (!enabled) {
       await AttemptSession.findOneAndUpdate(
@@ -997,6 +997,31 @@ router.post("/sessions/:attemptId/video-mode", async (req, res) => {
         { new: true }
       );
       return res.json({ ok: true, enabled: false });
+    }
+
+    const existing = await AttemptSession.findById(req.params.attemptId);
+    if (!existing || existing.status !== "in_progress") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+
+    // Reuse active fresh streamId so multiple admin tabs or reloads do not reset each other
+    const existingVs = existing.proctor?.videoStream;
+    const vsAgeMs = existingVs?.requestedAt
+      ? now.getTime() - new Date(existingVs.requestedAt).getTime()
+      : Infinity;
+    const isFreshActive =
+      !forceRestart &&
+      existingVs &&
+      existingVs.streamId &&
+      (vsAgeMs <= 3000 || (vsAgeMs <= 8000 && existingVs.initChunk?.data));
+
+    if (isFreshActive) {
+      await AttemptSession.findOneAndUpdate(
+        { _id: req.params.attemptId, status: "in_progress" },
+        { $set: { "proctor.videoStream.requestedAt": now } },
+        { new: true }
+      );
+      return res.json({ ok: true, enabled: true, reused: true, streamId: existingVs.streamId });
     }
 
     const nextStreamId =

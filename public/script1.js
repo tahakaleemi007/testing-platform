@@ -18,6 +18,7 @@ let antiCheatInitialized = false;
 let progressSyncTimer = null;
 let heartbeatInterval = null;
 let inFlightSyncPromise = null;
+let progressSyncQueued = false;
 let inFlightCheatPromise = null;
 let cheatWarningTimer = null;
 let lastViolationAt = 0;
@@ -67,7 +68,11 @@ function saveLocalDraftAnswers() {
   try {
     localStorage.setItem(
       getDraftStorageKey(activeAttemptId),
-      JSON.stringify({ answers: userAnswers, currentQuestionIndex: index })
+      JSON.stringify({
+        answers: userAnswers,
+        currentQuestionIndex: index,
+        savedAt: Date.now(),
+      })
     );
   } catch {}
 }
@@ -81,6 +86,21 @@ function loadLocalDraftAnswers(attemptId) {
   }
 }
 
+function mergeResumedDraftAnswers(serverAnswers, localDraft, serverLastSavedAt) {
+  const serverList = Array.isArray(serverAnswers) ? serverAnswers : [];
+  const serverMs = serverLastSavedAt ? new Date(serverLastSavedAt).getTime() : 0;
+  const localMs = Number(localDraft?.savedAt) || 0;
+  const preferLocal = Boolean(localDraft && Array.isArray(localDraft.answers) && localMs > serverMs);
+
+  return questions.map((_, i) => {
+    const serverChoice = Array.isArray(serverList[i]) ? serverList[i] : [];
+    const localChoice =
+      localDraft && Array.isArray(localDraft.answers?.[i]) ? localDraft.answers[i] : [];
+    if (preferLocal) return localChoice;
+    return serverChoice.length > 0 ? serverChoice : localChoice;
+  });
+}
+
 function clearLocalAttemptState(examName, attemptId) {
   try {
     if (examName) localStorage.removeItem(getAttemptStorageKey(examName));
@@ -88,24 +108,67 @@ function clearLocalAttemptState(examName, attemptId) {
   } catch {}
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  if (typeof AbortController === "undefined" || options.keepalive) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function syncProgressToServer({ keepalive = false } = {}) {
   if (!activeAttemptId || !activeAttemptToken || isSubmitting) return;
-  const req = fetch(`/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    keepalive,
-    body: JSON.stringify({
-      attemptToken: activeAttemptToken,
-      answers: userAnswers,
-      currentQuestionIndex: index,
-    }),
-  }).catch(() => {});
-  inFlightSyncPromise = req;
-  try {
-    await req;
-  } finally {
-    if (inFlightSyncPromise === req) inFlightSyncPromise = null;
+
+  if (keepalive) {
+    fetch(`/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      keepalive: true,
+      body: JSON.stringify({
+        attemptToken: activeAttemptToken,
+        answers: userAnswers,
+        currentQuestionIndex: index,
+      }),
+    }).catch(() => {});
+    return;
   }
+
+  // Serialize progress PATCHes so slower earlier requests never overwrite newer answers/indices
+  if (inFlightSyncPromise) {
+    progressSyncQueued = true;
+    await inFlightSyncPromise.catch(() => {});
+    if (isSubmitting) return;
+  }
+
+  do {
+    progressSyncQueued = false;
+    const snapshotAnswers = userAnswers.map((a) => (Array.isArray(a) ? [...a] : []));
+    const snapshotIndex = index;
+    const req = fetchWithTimeout(
+      `/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          attemptToken: activeAttemptToken,
+          answers: snapshotAnswers,
+          currentQuestionIndex: snapshotIndex,
+        }),
+      },
+      7000
+    ).catch(() => {});
+    inFlightSyncPromise = req;
+    try {
+      await req;
+    } finally {
+      if (inFlightSyncPromise === req) inFlightSyncPromise = null;
+    }
+  } while (progressSyncQueued && !isSubmitting && activeAttemptId && activeAttemptToken);
 }
 
 function scheduleProgressSync() {
@@ -395,14 +458,8 @@ async function tryResumeExistingAttempt() {
       if (cidEl) cidEl.value = data.candidate.candidateId || "";
     }
 
-    const serverAnswers = Array.isArray(data.answers) ? data.answers : [];
     const localDraft = loadLocalDraftAnswers(activeAttemptId);
-    userAnswers = questions.map((_, i) => {
-      const serverChoice = Array.isArray(serverAnswers[i]) ? serverAnswers[i] : [];
-      const localChoice =
-        localDraft && Array.isArray(localDraft.answers?.[i]) ? localDraft.answers[i] : [];
-      return serverChoice.length > 0 ? serverChoice : localChoice;
-    });
+    userAnswers = mergeResumedDraftAnswers(data.answers, localDraft, data.lastSavedAt);
 
     const candidateIndex =
       typeof localDraft?.currentQuestionIndex === "number"
@@ -778,16 +835,25 @@ async function submitAnswers(reason = "Manual submission") {
     const endpoint = activeAttemptId && activeAttemptToken ? "/api/attempts/submit" : "/submit";
     const bodyStr = JSON.stringify(payload);
     const sendSubmit = () =>
-      fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        keepalive: bodyStr.length < 60000,
-        body: bodyStr,
-      });
+      fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          keepalive: bodyStr.length < 60000,
+          body: bodyStr,
+        },
+        10000
+      );
 
-    let res = await sendSubmit();
-    // Retry once on transient 5xx / network hiccup during auto-submit
-    if (res.status >= 500) {
+    let res;
+    try {
+      res = await sendSubmit();
+      if (res.status >= 500) {
+        await new Promise((r) => setTimeout(r, 500));
+        res = await sendSubmit();
+      }
+    } catch (firstErr) {
       await new Promise((r) => setTimeout(r, 500));
       res = await sendSubmit();
     }
@@ -1151,12 +1217,21 @@ document.addEventListener("DOMContentLoaded", () => {
       activeAttemptToken = startData.attemptToken;
       saveLocalAttemptSession(exam.name, activeAttemptId, activeAttemptToken);
 
-      userAnswers = Array.isArray(startData.answers) ? startData.answers : [];
+      const localDraft = startData.resumed ? loadLocalDraftAnswers(activeAttemptId) : null;
+      userAnswers = startData.resumed
+        ? mergeResumedDraftAnswers(startData.answers, localDraft, startData.lastSavedAt)
+        : Array.isArray(startData.answers)
+        ? startData.answers
+        : [];
+      const fallbackIdx =
+        typeof localDraft?.currentQuestionIndex === "number"
+          ? localDraft.currentQuestionIndex
+          : startData.currentQuestionIndex;
       index =
-        Number.isInteger(startData.currentQuestionIndex) &&
-        startData.currentQuestionIndex >= 0 &&
-        startData.currentQuestionIndex < questions.length
-          ? startData.currentQuestionIndex
+        Number.isInteger(fallbackIdx) &&
+        fallbackIdx >= 0 &&
+        fallbackIdx < questions.length
+          ? fallbackIdx
           : 0;
       cheatCount = typeof startData.cheatCount === "number" ? startData.cheatCount : 0;
 

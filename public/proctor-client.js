@@ -31,8 +31,10 @@
   // Continuous HTTP MediaRecorder video relay fallback (used only when WebRTC P2P cannot connect)
   let mediaRecorder = null;
   let activeVideoStreamId = null;
+  let firstVideoChunkAcked = false;
   let videoChunkSeq = 0;
   let videoUploadQueue = Promise.resolve();
+  let lastServerSyncAt = 0;
 
   // Continuous low-res frame loop (used during startup & on browsers without WebM MSE like Safari)
   let fastFrameActive = false;
@@ -44,6 +46,19 @@
   const FRAME_FALLBACK_INTERVAL_MS = 2500;
   const FAST_FRAME_LOOP_GAP_MS = 180;
   const VIDEO_CHUNK_TIMESLICE_MS = 400;
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+    if (typeof AbortController === "undefined") {
+      return fetch(url, options);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   function describeCameraError(err) {
     if (!global.isSecureContext) {
@@ -116,10 +131,12 @@
   async function ensureIceServers() {
     if (cachedIceServers) return cachedIceServers;
     try {
-      const iceRes = await fetch(
+      const iceRes = await fetchWithTimeout(
         `/api/proctor/ice-config?attemptId=${encodeURIComponent(
           currentAttemptId
-        )}&attemptToken=${encodeURIComponent(currentAttemptToken)}`
+        )}&attemptToken=${encodeURIComponent(currentAttemptToken)}`,
+        {},
+        4500
       );
       const iceData = await iceRes.json().catch(() => ({}));
       if (Array.isArray(iceData.iceServers) && iceData.iceServers.length > 0) {
@@ -179,7 +196,9 @@
       mediaRecorder = null;
     }
     activeVideoStreamId = null;
+    firstVideoChunkAcked = false;
     videoChunkSeq = 0;
+    videoUploadQueue = Promise.resolve();
   }
 
   function startVideoRelay(streamId) {
@@ -199,6 +218,7 @@
 
     stopVideoRelay();
     activeVideoStreamId = streamId;
+    firstVideoChunkAcked = false;
     videoChunkSeq = 0;
 
     const mimeType = pickRecorderMimeType();
@@ -214,8 +234,34 @@
       return;
     }
     mediaRecorder = rec;
-    stopFastFrameLoop();
     const chosenMime = rec.mimeType || mimeType || "video/webm;codecs=vp8";
+
+    const postChunkWithRetry = async (payloadStr) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetchWithTimeout(
+            "/api/proctor/video-chunk",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: payloadStr,
+            },
+            5000
+          );
+          if (res.status >= 500 && attempt === 0) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          return res;
+        } catch (err) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
 
     rec.ondataavailable = (event) => {
       if (!event.data || event.data.size === 0) return;
@@ -231,18 +277,16 @@
             return;
           }
           const base64Data = await blobToBase64(blob);
-          const res = await fetch("/api/proctor/video-chunk", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              attemptId: currentAttemptId,
-              attemptToken: currentAttemptToken,
-              streamId,
-              seq,
-              mimeType: chosenMime,
-              data: base64Data,
-            }),
+          const payloadStr = JSON.stringify({
+            attemptId: currentAttemptId,
+            attemptToken: currentAttemptToken,
+            streamId,
+            seq,
+            mimeType: chosenMime,
+            data: base64Data,
           });
+          const res = await postChunkWithRetry(payloadStr);
+          lastServerSyncAt = Date.now();
           const data = await res.json().catch(() => ({}));
           if (res.status === 409) {
             stopVideoRelay();
@@ -251,9 +295,22 @@
             }
             return;
           }
+          if (!res.ok) {
+            throw new Error(data.error || "Chunk upload failed");
+          }
+          if (seq >= 0) {
+            firstVideoChunkAcked = true;
+            stopFastFrameLoop();
+          }
           handleServerSignals(data);
         })
-        .catch(() => {});
+        .catch(() => {
+          // On unrecoverable chunk failure, cleanly drop relay so continuous fast-frames or clean restart recovers immediately
+          if (activeVideoStreamId === streamId) {
+            stopVideoRelay();
+            startFastFrameLoop();
+          }
+        });
     };
 
     try {
@@ -320,7 +377,7 @@
       isDisconnected ||
       !hasLiveTrack() ||
       isWebRtcConnected() ||
-      activeVideoStreamId
+      (activeVideoStreamId && firstVideoChunkAcked)
     ) {
       return;
     }
@@ -334,7 +391,7 @@
         isDisconnected ||
         !hasLiveTrack() ||
         isWebRtcConnected() ||
-        activeVideoStreamId
+        (activeVideoStreamId && firstVideoChunkAcked)
       ) {
         stopFastFrameLoop();
         return;
@@ -344,17 +401,22 @@
       if (frameDataUrl) {
         lastFrameUploadAt = Date.now();
         try {
-          const res = await fetch("/api/proctor/frame", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              attemptId: currentAttemptId,
-              attemptToken: currentAttemptToken,
-              frameDataUrl,
-              cameraStatus: "live",
-              connectionHealth: "good",
-            }),
-          });
+          const res = await fetchWithTimeout(
+            "/api/proctor/frame",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                attemptId: currentAttemptId,
+                attemptToken: currentAttemptToken,
+                frameDataUrl,
+                cameraStatus: "live",
+                connectionHealth: "good",
+              }),
+            },
+            4500
+          );
+          lastServerSyncAt = Date.now();
           const data = await res.json().catch(() => ({}));
           handleServerSignals(data);
         } catch {}
@@ -553,39 +615,52 @@
     } else if (activeVideoStreamId) {
       stopVideoRelay();
     }
-    if (data.fastFrameRequest?.active && !isWebRtcConnected() && !activeVideoStreamId) {
+    if (data.fastFrameRequest?.active && !isWebRtcConnected() && !(activeVideoStreamId && firstVideoChunkAcked)) {
       startFastFrameLoop();
-    } else if (fastFrameActive && (!data.fastFrameRequest?.active || isWebRtcConnected() || activeVideoStreamId)) {
+    } else if (
+      fastFrameActive &&
+      (!data.fastFrameRequest?.active || isWebRtcConnected() || (activeVideoStreamId && firstVideoChunkAcked))
+    ) {
       stopFastFrameLoop();
     }
   }
 
-  async function sendStatusHeartbeat(cameraStatus, connectionHealth) {
+  async function sendStatusHeartbeat(cameraStatus, connectionHealth, { force = false } = {}) {
     if (!currentAttemptId || !currentAttemptToken || isStopped || isPaused) return;
     const webrtcUp = isWebRtcConnected();
+
+    // Avoid redundant /status requests if fast-frame or video-chunk loop just synced within 500ms
+    if (!force && cameraStatus === "live" && Date.now() - lastServerSyncAt < 500) {
+      return;
+    }
 
     const nowMs = Date.now();
     const shouldUploadFallbackFrame =
       cameraStatus === "live" &&
       !webrtcUp &&
-      !activeVideoStreamId &&
+      !(activeVideoStreamId && firstVideoChunkAcked) &&
       nowMs - lastFrameUploadAt >= FRAME_FALLBACK_INTERVAL_MS;
 
     const frameDataUrl = shouldUploadFallbackFrame ? captureFallbackFrame() : null;
     if (frameDataUrl) {
       lastFrameUploadAt = nowMs;
       try {
-        const frameRes = await fetch("/api/proctor/frame", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            attemptId: currentAttemptId,
-            attemptToken: currentAttemptToken,
-            frameDataUrl,
-            cameraStatus,
-            connectionHealth,
-          }),
-        });
+        const frameRes = await fetchWithTimeout(
+          "/api/proctor/frame",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              attemptId: currentAttemptId,
+              attemptToken: currentAttemptToken,
+              frameDataUrl,
+              cameraStatus,
+              connectionHealth,
+            }),
+          },
+          4500
+        );
+        lastServerSyncAt = Date.now();
         const frameData = await frameRes.json().catch(() => ({}));
         handleServerSignals(frameData);
         return;
@@ -598,16 +673,21 @@
     }
 
     try {
-      const res = await fetch("/api/proctor/status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          attemptId: currentAttemptId,
-          attemptToken: currentAttemptToken,
-          cameraStatus,
-          connectionHealth,
-        }),
-      });
+      const res = await fetchWithTimeout(
+        "/api/proctor/status",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            attemptId: currentAttemptId,
+            attemptToken: currentAttemptToken,
+            cameraStatus,
+            connectionHealth,
+          }),
+        },
+        4500
+      );
+      lastServerSyncAt = Date.now();
       const data = await res.json().catch(() => ({}));
       handleServerSignals(data);
     } catch {
@@ -702,10 +782,15 @@
 
   function scheduleNextHeartbeat() {
     if (isStopped) return;
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
     const isConnected = peerConnection && peerConnection.connectionState === "connected";
     const delay = isConnected ? HEARTBEAT_STEADY_MS : HEARTBEAT_FAST_MS;
 
     heartbeatTimer = setTimeout(async () => {
+      heartbeatTimer = null;
       if (isStopped) return;
       const live = hasLiveTrack();
       await sendStatusHeartbeat(live ? "live" : "disconnected", live ? "good" : "offline");

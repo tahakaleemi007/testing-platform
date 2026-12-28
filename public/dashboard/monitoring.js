@@ -62,7 +62,21 @@ const state = {
 // Persistent per-candidate card DOM, WebRTC peers & continuous HTTP MSE relays (prevents video flicker on refresh)
 const cardEntries = new Map(); // attemptId -> { cardEl, videoEl, snapImgEl, placeholderEl, badgeEl, metaEl, feedLabelEl, warnBtn, endBtn, session }
 const peerEntries = new Map(); // attemptId -> { pc, stream, viewerId, offerId, startedAt, signalPoll, appliedCandidateCount, connecting, failed }
-const mseEntries = new Map(); // attemptId -> { streamId, mediaSource, objectUrl, sourceBuffer, mimeType, expectedSeq, queue, flushing, trimming, pollTimer, ready, stopped }
+const mseEntries = new Map(); // attemptId -> { streamId, mediaSource, objectUrl, sourceBuffer, mimeType, expectedSeq, queue, flushing, trimming, pollTimer, ready, stopped, startedAt }
+const webrtcCooldowns = new Map(); // attemptId -> { failures, nextRetryAt }
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+  if (typeof AbortController === "undefined" || options.keepalive) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function showAlert(msg, type = "error") {
   const box = document.getElementById("monitor-alert");
@@ -189,7 +203,7 @@ function closeMseForAttempt(attemptId, { notifyServer = false } = {}) {
   }
 }
 
-async function ensureMseRelayForSession(session) {
+async function ensureMseRelayForSession(session, { forceRestart = false } = {}) {
   const attemptId = session._id;
   if (!canUseMseVideo()) return;
   const canStream = session.sessionStatus === "in_progress" && session.cameraStatus === "live";
@@ -237,6 +251,8 @@ async function ensureMseRelayForSession(session) {
     ready: false,
     stopped: false,
     restarting: false,
+    startedAt: Date.now(),
+    lastChunkAt: Date.now(),
   };
   mseEntries.set(attemptId, entry);
 
@@ -331,7 +347,7 @@ async function ensureMseRelayForSession(session) {
   };
 
   try {
-    const startRes = await fetch(
+    const startRes = await fetchWithTimeout(
       `/api/proctor/sessions/${encodeURIComponent(attemptId)}/video-mode`,
       {
         method: "POST",
@@ -339,12 +355,18 @@ async function ensureMseRelayForSession(session) {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ enabled: true, streamId }),
-      }
+        body: JSON.stringify({ enabled: true, streamId, forceRestart }),
+      },
+      5000
     );
+    const startData = await startRes.json().catch(() => ({}));
     if (!startRes.ok || entry.stopped || mseEntries.get(attemptId) !== entry) {
       closeMseForAttempt(attemptId);
       return;
+    }
+    // Adopt active shared streamId if server reused an active stream for multi-admin stability
+    if (startData.streamId) {
+      entry.streamId = startData.streamId;
     }
 
     const pollChunks = async () => {
@@ -361,13 +383,21 @@ async function ensureMseRelayForSession(session) {
         return;
       }
 
+      // If relay failed to receive chunks within 5s or stalled >6s, reset cleanly so Tier 3 frames & fresh relay take over
+      const nowMs = Date.now();
+      if ((!entry.ready && nowMs - entry.startedAt > 5500) || (entry.ready && nowMs - entry.lastChunkAt > 6000)) {
+        closeMseForAttempt(attemptId);
+        return;
+      }
+
       try {
         const afterSeq = entry.expectedSeq - 1;
-        const vidRes = await fetch(
+        const vidRes = await fetchWithTimeout(
           `/api/proctor/sessions/${encodeURIComponent(attemptId)}/video?streamId=${encodeURIComponent(
-            streamId
+            entry.streamId
           )}&afterSeq=${afterSeq}`,
-          { headers: { Authorization: `Bearer ${token}` } }
+          { headers: { Authorization: `Bearer ${token}` } },
+          4500
         );
         if (vidRes.status === 401) {
           redirectToLogin();
@@ -376,20 +406,27 @@ async function ensureMseRelayForSession(session) {
         if (vidRes.ok) {
           const vidData = await vidRes.json().catch(() => ({}));
           if (!vidData.active) {
-            if (vidData.streamId && vidData.streamId !== streamId) {
+            if (vidData.streamId && vidData.streamId !== entry.streamId) {
               closeMseForAttempt(attemptId);
               return;
             }
           } else {
-            if (
+            const chunks = Array.isArray(vidData.chunks) ? vidData.chunks : [];
+            const missingExpected =
               entry.expectedSeq > 0 &&
-              typeof vidData.firstStoredSeq === "number" &&
-              vidData.firstStoredSeq > entry.expectedSeq &&
+              chunks.length > 0 &&
+              chunks[0].seq > entry.expectedSeq;
+
+            if (
+              ((entry.expectedSeq > 0 &&
+                typeof vidData.firstStoredSeq === "number" &&
+                vidData.firstStoredSeq > entry.expectedSeq) ||
+                missingExpected) &&
               !entry.restarting
             ) {
               entry.restarting = true;
               closeMseForAttempt(attemptId);
-              ensureMseRelayForSession(session);
+              ensureMseRelayForSession(session, { forceRestart: true });
               return;
             }
 
@@ -397,13 +434,15 @@ async function ensureMseRelayForSession(session) {
               attachMediaSource(vidData.mimeType);
               entry.queue.push(base64ToUint8Array(vidData.initChunk.data));
               entry.expectedSeq = 1;
+              entry.lastChunkAt = Date.now();
             }
 
-            if (Array.isArray(vidData.chunks) && vidData.chunks.length > 0) {
-              for (const c of vidData.chunks) {
+            if (chunks.length > 0) {
+              for (const c of chunks) {
                 if (c.seq === entry.expectedSeq) {
                   entry.queue.push(base64ToUint8Array(c.data));
                   entry.expectedSeq++;
+                  entry.lastChunkAt = Date.now();
                 }
               }
             }
@@ -413,7 +452,7 @@ async function ensureMseRelayForSession(session) {
       } catch {}
 
       if (!entry.stopped && mseEntries.get(attemptId) === entry) {
-        entry.pollTimer = setTimeout(pollChunks, 350);
+        entry.pollTimer = setTimeout(pollChunks, 400);
       }
     };
 
@@ -468,6 +507,7 @@ async function ensureLiveWebRtcForSession(session) {
   if (!canStream) {
     closePeerForAttempt(attemptId);
     closeMseForAttempt(attemptId);
+    webrtcCooldowns.delete(attemptId);
     return;
   }
 
@@ -478,7 +518,7 @@ async function ensureLiveWebRtcForSession(session) {
     const isConnected =
       cState === "connected" || iceState === "connected" || iceState === "completed";
     const ageMs = Date.now() - (existing.startedAt || 0);
-    const timedOutConnecting = !isConnected && ageMs > 15000;
+    const timedOutConnecting = !isConnected && ageMs > 12000;
     const stuckDisconnected = cState === "disconnected" || iceState === "disconnected";
     const isActiveState =
       cState === "new" ||
@@ -493,6 +533,13 @@ async function ensureLiveWebRtcForSession(session) {
       ensureMseRelayForSession(session);
       return;
     }
+  }
+
+  // Respect WebRTC failure cooldown so relay stays uninterrupted on strict NATs without TURN
+  const cooldown = webrtcCooldowns.get(attemptId);
+  if (cooldown && Date.now() < cooldown.nextRetryAt) {
+    ensureMseRelayForSession(session);
+    return;
   }
 
   closePeerForAttempt(attemptId);
@@ -558,10 +605,25 @@ async function ensureLiveWebRtcForSession(session) {
       }
     };
 
+    const markWebRtcFailed = () => {
+      if (peerEntries.get(attemptId) !== peerEntry) return;
+      peerEntry.failed = true;
+      peerEntry.connecting = false;
+      const prevFails = (webrtcCooldowns.get(attemptId)?.failures || 0) + 1;
+      const waitMs = Math.min(60000, 15000 * Math.pow(2, prevFails - 1));
+      webrtcCooldowns.set(attemptId, { failures: prevFails, nextRetryAt: Date.now() + waitMs });
+      if (peerEntry.signalPoll) {
+        clearInterval(peerEntry.signalPoll);
+        peerEntry.signalPoll = null;
+      }
+      ensureMseRelayForSession(session);
+    };
+
     pc.onconnectionstatechange = () => {
       if (peerEntries.get(attemptId) !== peerEntry) return;
       if (pc.connectionState === "connected") {
         peerEntry.connecting = false;
+        webrtcCooldowns.delete(attemptId);
         closeMseForAttempt(attemptId, { notifyServer: true });
         if (peerEntry.signalPoll) {
           clearInterval(peerEntry.signalPoll);
@@ -571,13 +633,7 @@ async function ensureLiveWebRtcForSession(session) {
         if (card) updateCardFeedVisual(card, card.session, peerEntry, null);
         syncFocusStreamFromCard(attemptId);
       } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-        peerEntry.failed = true;
-        peerEntry.connecting = false;
-        if (peerEntry.signalPoll) {
-          clearInterval(peerEntry.signalPoll);
-          peerEntry.signalPoll = null;
-        }
-        ensureMseRelayForSession(session);
+        markWebRtcFailed();
       }
     };
 
@@ -606,43 +662,40 @@ async function ensureLiveWebRtcForSession(session) {
     if (peerEntries.get(attemptId) !== peerEntry) return;
     offerPosted = true;
 
-    await fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+    await fetchWithTimeout(
+      `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          viewerId: currentViewerId,
+          offerId: currentOfferId,
+          offer: pc.localDescription.toJSON(),
+          candidates: initialCandidates,
+        }),
       },
-      body: JSON.stringify({
-        viewerId: currentViewerId,
-        offerId: currentOfferId,
-        offer: pc.localDescription.toJSON(),
-        candidates: initialCandidates,
-      }),
-    });
+      5000
+    );
 
     // Poll student answer + ICE candidates quickly until WebRTC connects or times out
     const pollAnswer = async () => {
       if (peerEntries.get(attemptId) !== peerEntry) return;
       const cState = pc.connectionState;
-      const timedOut = Date.now() - peerEntry.startedAt > 25000 && !peerEntry.stream;
+      const timedOut = Date.now() - peerEntry.startedAt > 12000 && !peerEntry.stream;
       if (cState === "closed" || cState === "failed" || timedOut) {
-        if (peerEntry.signalPoll) {
-          clearInterval(peerEntry.signalPoll);
-          peerEntry.signalPoll = null;
-        }
-        if (timedOut) {
-          peerEntry.failed = true;
-          peerEntry.connecting = false;
-          ensureMseRelayForSession(session);
-        }
+        markWebRtcFailed();
         return;
       }
       try {
-        const sigRes = await fetch(
+        const sigRes = await fetchWithTimeout(
           `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal?viewerId=${encodeURIComponent(
             currentViewerId
           )}`,
-          { headers: { Authorization: `Bearer ${token}` } }
+          { headers: { Authorization: `Bearer ${token}` } },
+          4500
         );
         if (sigRes.status === 401) {
           redirectToLogin();
@@ -918,9 +971,11 @@ async function fetchSessions() {
     if (state.search.trim()) params.set("search", state.search.trim());
     if (state.test) params.set("test", state.test);
 
-    const res = await fetch(`/api/proctor/sessions?${params.toString()}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await fetchWithTimeout(
+      `/api/proctor/sessions?${params.toString()}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      6000
+    );
     if (res.status === 401) {
       redirectToLogin();
       return;
@@ -1289,22 +1344,36 @@ async function pollFastFramesOnce() {
 
   if (needIds.length === 0) return;
 
+  const t0 = Date.now();
   try {
-    const res = await fetch(`/api/proctor/live-frames?ids=${encodeURIComponent(needIds.join(","))}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const res = await fetchWithTimeout(
+      `/api/proctor/live-frames?ids=${encodeURIComponent(needIds.join(","))}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+      4500
+    );
     if (res.status === 401) {
       redirectToLogin();
-      return;
+      return Math.max(240, Date.now() - t0);
     }
-    if (!res.ok) return;
+    if (!res.ok) return 600;
     const data = await res.json().catch(() => ({}));
     const frames = data.frames || {};
 
     for (const [id, info] of Object.entries(frames)) {
-      if (!info || !info.frame) continue;
+      if (!info) continue;
       const card = cardEntries.get(id);
       if (!card) continue;
+
+      if (info.statusBadge && card.session.statusBadge !== info.statusBadge) {
+        card.session.statusBadge = info.statusBadge;
+        card.badgeEl.textContent = info.statusBadge;
+        card.badgeEl.className = `badge status-badge ${badgeClassForStatus(info.statusBadge)}`;
+        if (info.statusBadge === "Disconnected") {
+          updateCardFeedVisual(card, card.session, peerEntries.get(id), mseEntries.get(id));
+          continue;
+        }
+      }
+      if (!info.frame) continue;
 
       card.session.latestFrame = info.frame;
       card.session.frameUpdatedAt = info.frameUpdatedAt || card.session.frameUpdatedAt;
@@ -1312,7 +1381,7 @@ async function pollFastFramesOnce() {
 
       const peer = peerEntries.get(id);
       const mse = mseEntries.get(id);
-      if (!(peer && peer.stream) && !(mse && mse.ready)) {
+      if (!(peer && peer.stream) && !(mse && mse.ready) && card.session.statusBadge !== "Disconnected") {
         card.snapImgEl.src = info.frame;
         card.snapImgEl.style.display = "block";
         card.placeholderEl.style.display = "none";
@@ -1337,7 +1406,10 @@ async function pollFastFramesOnce() {
         }
       }
     }
-  } catch {}
+    return Math.min(700, Math.max(240, Math.round((Date.now() - t0) * 0.8 + 180)));
+  } catch {
+    return 650;
+  }
 }
 
 function startFastFramePolling() {
@@ -1347,9 +1419,9 @@ function startFastFramePolling() {
   state.fastFrameActive = true;
   const tick = async () => {
     if (!state.fastFrameActive) return;
-    await pollFastFramesOnce();
+    const nextDelay = (await pollFastFramesOnce()) || 250;
     if (!state.fastFrameActive) return;
-    state.fastFrameTimer = setTimeout(tick, 240);
+    state.fastFrameTimer = setTimeout(tick, nextDelay);
   };
   state.fastFrameTimer = setTimeout(tick, 240);
 }

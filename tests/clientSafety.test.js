@@ -157,4 +157,22 @@ describe("Student exam client safety (script1.js)", () => {
     );
     assert.deepEqual(Array.from(normalLimit), [false, true]);
   });
+
+  it("reconciles newer local draft answers on resume without losing unchecked choices", () => {
+    const { sandbox } = loadScript1InVm();
+    const merged = vm.runInContext(
+      `
+      questions = [{ question: "Q1" }, { question: "Q2" }];
+      JSON.stringify(
+        mergeResumedDraftAnswers(
+          [["b"], ["a"]],
+          { answers: [[], ["c"]], savedAt: 2000 },
+          1000
+        )
+      );
+    `,
+      sandbox
+    );
+    assert.deepEqual(JSON.parse(merged), [[], ["c"]]);
+  });
 });

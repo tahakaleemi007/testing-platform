@@ -810,4 +810,42 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     assert.equal(nextPoll.status, 200);
     assert.deepEqual(nextPoll.json.fastFrameRequest, { active: true });
   });
+
+  it("reuses active streamId for concurrent admin viewers unless forceRestart is true", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Multi Admin Student",
+        branch: "CSE",
+        year: 2,
+        email: "multiadmin@example.com",
+        uniqueCode: "LIVE2026",
+        examName: "Proctored Live Exam",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId } = startRes.json;
+    const adminToken = makeAdminToken();
+
+    const m1 = await requestJson("POST", `/api/proctor/sessions/${attemptId}/video-mode`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { enabled: true, streamId: "stream_shared_1" },
+    });
+    assert.equal(m1.status, 200);
+    assert.equal(m1.json.streamId, "stream_shared_1");
+
+    const m2 = await requestJson("POST", `/api/proctor/sessions/${attemptId}/video-mode`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { enabled: true, streamId: "stream_second_tab" },
+    });
+    assert.equal(m2.status, 200);
+    assert.equal(m2.json.reused, true);
+    assert.equal(m2.json.streamId, "stream_shared_1");
+
+    const m3 = await requestJson("POST", `/api/proctor/sessions/${attemptId}/video-mode`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { enabled: true, streamId: "stream_forced_new", forceRestart: true },
+    });
+    assert.equal(m3.status, 200);
+    assert.equal(m3.json.streamId, "stream_forced_new");
+  });
 });

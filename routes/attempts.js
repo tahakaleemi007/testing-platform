@@ -157,6 +157,7 @@ router.post("/start", async (req, res) => {
         attemptToken: target.attemptToken,
         resumed: true,
         startedAt: target.startedAt,
+        lastSavedAt: target.lastSavedAt,
         currentQuestionIndex: activeIdx,
         answers: sanitizeAnswerArray(target.answers, totalQuestions),
         cheatCount: target.cheatCount || 0,
@@ -278,6 +279,7 @@ router.post("/resume", async (req, res) => {
         email: updated.email,
       },
       startedAt: updated.startedAt,
+      lastSavedAt: updated.lastSavedAt,
       currentQuestionIndex: activeIdx,
       answers: sanitizeAnswerArray(updated.answers, questions.length),
       cheatCount: updated.cheatCount || 0,
@@ -376,7 +378,8 @@ async function completeAttemptSession(
   const flushedTimes =
     timing.times.length === questions.length ? timing.times : new Array(questions.length).fill(0);
 
-  const finalAnswers = Array.isArray(answers) ? answers : session.answers;
+  const finalAnswers =
+    Array.isArray(answers) && answers.length > 0 ? answers : session.answers;
   const graded = gradeAttempt({
     questions,
     answers: finalAnswers,

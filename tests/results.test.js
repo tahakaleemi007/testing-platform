@@ -736,4 +736,29 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     const saved = Array.from(responsesStore.values())[0];
     assert.equal(saved.cheatCount, 1);
   });
+
+  it("preserves server-saved answers when submit receives an empty answers array", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Empty Array Preserve",
+        branch: "CSE",
+        year: 2,
+        email: "preserve@example.com",
+        uniqueCode: "SCI2026",
+        examName: "Sample Science Quiz",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+
+    await requestJson("PATCH", `/api/attempts/${attemptId}/progress`, {
+      body: { attemptToken, answers: [["b"], ["a", "c"], []], currentQuestionIndex: 1 },
+    });
+
+    const subRes = await requestJson("POST", "/api/attempts/submit", {
+      body: { attemptId, attemptToken, answers: [], reason: "Time expired" },
+    });
+    assert.equal(subRes.status, 200);
+    assert.equal(subRes.json.marksScored, 2);
+  });
 });
