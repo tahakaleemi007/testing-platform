@@ -573,10 +573,12 @@ function updateTimerDisplay(seconds) {
 
 function overallTimer(initialSeconds) {
   if (!testDuration || isNaN(testDuration)) return;
-  timeLeft =
+  const startSeconds =
     typeof initialSeconds === "number" && !isNaN(initialSeconds)
       ? Math.max(0, initialSeconds)
       : testDuration * 60;
+  const deadlineMs = Date.now() + startSeconds * 1000;
+  timeLeft = startSeconds;
   updateTimerDisplay(timeLeft);
   clearInterval(timerInterval);
 
@@ -586,32 +588,34 @@ function overallTimer(initialSeconds) {
   }
 
   timerInterval = setInterval(() => {
-    timeLeft--;
+    timeLeft = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
     updateTimerDisplay(timeLeft);
     if (timeLeft <= 0) {
       clearInterval(timerInterval);
       submitAnswers("Time expired");
     }
-  }, 1000);
+  }, 500);
 }
 
 function perQuestionTimer(initialSeconds) {
   if (!perQuestionDuration || isNaN(perQuestionDuration)) return;
-  timeLeft =
+  const startSeconds =
     typeof initialSeconds === "number" && !isNaN(initialSeconds)
       ? Math.max(1, initialSeconds)
       : perQuestionDuration;
+  const deadlineMs = Date.now() + startSeconds * 1000;
+  timeLeft = startSeconds;
   updateTimerDisplay(timeLeft);
   clearInterval(timerInterval);
 
   timerInterval = setInterval(() => {
-    timeLeft--;
+    timeLeft = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
     updateTimerDisplay(timeLeft);
     if (timeLeft <= 0) {
       clearInterval(timerInterval);
       moveToNextQuestion();
     }
-  }, 1000);
+  }, 500);
 }
 
 function moveToNextQuestion() {
@@ -685,25 +689,42 @@ async function submitAnswers(reason = "Manual submission") {
 
   try {
     const endpoint = activeAttemptId && activeAttemptToken ? "/api/attempts/submit" : "/submit";
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const bodyStr = JSON.stringify(payload);
+    const sendSubmit = () =>
+      fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        keepalive: bodyStr.length < 60000,
+        body: bodyStr,
+      });
+
+    let res = await sendSubmit();
+    // Retry once on transient 5xx / network hiccup during auto-submit
+    if (res.status >= 500) {
+      await new Promise((r) => setTimeout(r, 500));
+      res = await sendSubmit();
+    }
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || "Submission failed");
     }
 
-    clearLocalAttemptState(payload.examName, activeAttemptId);
+    const finishedExamName = payload.examName;
+    const finishedAttemptId = activeAttemptId;
+    activeAttemptId = null;
+    activeAttemptToken = null;
+    clearLocalAttemptState(finishedExamName, finishedAttemptId);
     if (window.ProctorClient) {
       window.ProctorClient.stop();
     }
+    const fsOverlay = document.getElementById("fs-exit-overlay");
+    if (fsOverlay) fsOverlay.style.display = "none";
+
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
-        examName: payload.examName,
+        examName: finishedExamName,
         score: data.score ?? 0,
         correctAnswers: data.correctAnswers ?? 0,
         totalQuestions: data.totalQuestions ?? questions.length,
@@ -723,6 +744,8 @@ async function submitAnswers(reason = "Manual submission") {
     if (window.ProctorClient?.setPaused) {
       window.ProctorClient.setPaused(false);
     }
+    const fsOverlay = document.getElementById("fs-exit-overlay");
+    if (fsOverlay) fsOverlay.style.display = "none";
     alert(`Failed to submit quiz: ${err.message}`);
   }
 }
@@ -763,7 +786,7 @@ function recordViolation(reason) {
   if (isLocked || isSubmitting) return;
   const now = Date.now();
   // Deduplicate simultaneous fullscreenchange + visibilitychange from a single Alt+Tab
-  if (now - lastViolationAt < 1200) return;
+  if (now - lastViolationAt < 400) return;
   lastViolationAt = now;
 
   cheatCount++;

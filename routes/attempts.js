@@ -258,7 +258,7 @@ async function handleProgressUpdate(req, res) {
       return res.status(404).json({ error: "Attempt session not found." });
     }
     if (session.status !== "in_progress") {
-      return res.status(409).json({ error: "Attempt has already been submitted." });
+      return res.json({ saved: false, alreadySubmitted: true });
     }
 
     const totalQuestions = Array.isArray(session.questionTimeMs) ? session.questionTimeMs.length : 0;
@@ -364,7 +364,13 @@ async function completeAttemptSession(
         : "Manual submission",
     proctorSummary: {
       flagged: Boolean(existingProctor.flagged),
-      flags: Array.isArray(existingProctor.flags) ? existingProctor.flags : [],
+      flags: Array.isArray(existingProctor.flags)
+        ? existingProctor.flags.map((f) => ({
+            flaggedAt: f.flaggedAt,
+            note: f.note || "",
+            flaggedBy: f.flaggedBy || "admin",
+          }))
+        : [],
       terminatedByAdmin: Boolean(terminatedByAdmin || existingProctor.terminated),
       terminationReason: finalTerminationReason,
       cameraDisconnectCount: Number(existingProctor.cameraDisconnectCount) || 0,
@@ -441,49 +447,55 @@ async function finalizeAttemptSubmission(req, res) {
     // Server-tracked attempt session path
     if (attemptId && attemptToken) {
       const session = await AttemptSession.findById(attemptId);
-      if (!session || session.attemptToken !== attemptToken) {
+      if (session && session.attemptToken !== attemptToken) {
         return res.status(404).json({ error: "Attempt session not found." });
       }
-
-      if (session.status === "submitted" && session.studentResponseId) {
-        const existingResp = await StudentResponse.findById(session.studentResponseId);
-        if (existingResp) {
-          return res.status(200).json({
-            message: "Data submitted successfully.",
-            score: existingResp.percentage,
-            percentage: existingResp.percentage,
-            correctAnswers: existingResp.correctCount,
-            marksScored: existingResp.marksScored,
-            totalMarks: existingResp.totalMarks,
-            totalQuestions: existingResp.totalQuestions,
-            totalTimeSeconds: existingResp.totalTimeSeconds,
-          });
+      if (!session) {
+        // Fall through to verified direct submission only if full candidate + uniqueCode fields are provided
+        if (!name || !branch || !year || !email || !uniqueCode || !examName) {
+          return res.status(404).json({ error: "Attempt session not found." });
         }
+      } else {
+        if (session.status === "submitted" && session.studentResponseId) {
+          const existingResp = await StudentResponse.findById(session.studentResponseId);
+          if (existingResp) {
+            return res.status(200).json({
+              message: "Data submitted successfully.",
+              score: existingResp.percentage,
+              percentage: existingResp.percentage,
+              correctAnswers: existingResp.correctCount,
+              marksScored: existingResp.marksScored,
+              totalMarks: existingResp.totalMarks,
+              totalQuestions: existingResp.totalQuestions,
+              totalTimeSeconds: existingResp.totalTimeSeconds,
+            });
+          }
+        }
+
+        const exam =
+          (await Exam.findById(session.examId)) || (await findLiveExamByName(session.examName));
+        if (!exam) {
+          return res.status(404).json({ error: "Exam not found." });
+        }
+
+        const { graded, totalTimeSeconds } = await completeAttemptSession(session, exam, {
+          answers,
+          cheatCount,
+          candidateId,
+          reason,
+        });
+
+        return res.status(200).json({
+          message: "Data submitted successfully.",
+          score: graded.percentage,
+          percentage: graded.percentage,
+          correctAnswers: graded.correctCount,
+          marksScored: graded.marksScored,
+          totalMarks: graded.totalMarks,
+          totalQuestions: graded.totalQuestions,
+          totalTimeSeconds,
+        });
       }
-
-      const exam =
-        (await Exam.findById(session.examId)) || (await findLiveExamByName(session.examName));
-      if (!exam) {
-        return res.status(404).json({ error: "Exam not found." });
-      }
-
-      const { graded, totalTimeSeconds } = await completeAttemptSession(session, exam, {
-        answers,
-        cheatCount,
-        candidateId,
-        reason,
-      });
-
-      return res.status(200).json({
-        message: "Data submitted successfully.",
-        score: graded.percentage,
-        percentage: graded.percentage,
-        correctAnswers: graded.correctCount,
-        marksScored: graded.marksScored,
-        totalMarks: graded.totalMarks,
-        totalQuestions: graded.totalQuestions,
-        totalTimeSeconds,
-      });
     }
 
     // Legacy direct submission fallback (without prior /start session)

@@ -13,6 +13,7 @@ const resultsRoutes = require("./routes/results");
 const proctorRoutes = require("./routes/proctor");
 const { finalizeAttemptSubmission } = require("./routes/attempts");
 const Exam = require("./models/Test");
+const StudentResponse = require("./models/StudentResponse");
 const { normalizeQuestions } = require("./utils/normalizeQuestions");
 
 // Validate JWT_SECRET configuration on startup
@@ -34,6 +35,8 @@ async function ensureDbConnected() {
       .connect(process.env.MONGO_URI)
       .then(() => {
         console.log("Connected to MongoDB");
+        // Drop legacy unique email index if present so candidates can submit multiple attempts
+        StudentResponse.collection?.dropIndex("email_1").catch(() => {});
       })
       .catch((err) => {
         dbConnectPromise = null;

@@ -572,4 +572,25 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
       AttemptSession.prototype.save = origSave;
     }
   });
+
+  it("falls back cleanly to verified direct submission if AttemptSession is missing during auto-submit", async () => {
+    const res = await requestJson("POST", "/api/attempts/submit", {
+      body: {
+        attemptId: "missing-sess-id",
+        attemptToken: "missing-tok",
+        name: "Fallback Student",
+        branch: "CSE",
+        year: 2,
+        email: "fallback@example.com",
+        uniqueCode: "SCI2026",
+        examName: "Sample Science Quiz",
+        answers: [["b"], ["a", "c"], ["d"]],
+        cheatCount: 3,
+        reason: "Auto-submitted (Exited fullscreen)",
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.marksScored, 3);
+    assert.equal(res.json.percentage, 100);
+  });
 });

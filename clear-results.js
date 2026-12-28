@@ -13,6 +13,7 @@ async function clearResults() {
 
   await mongoose.connect(mongoUri);
   console.log("Connected to MongoDB");
+  await StudentResponse.collection.dropIndex("email_1").catch(() => {});
 
   const [respResult, sessionResult, cheatResult] = await Promise.all([
     StudentResponse.deleteMany({}),
