@@ -54,15 +54,22 @@
           const result = JSON.parse(raw);
           document.getElementById("result-summary").style.display = "block";
           document.getElementById("result-exam").textContent = result.examName || "Quiz";
-          document.getElementById("result-score").textContent = `Score: ${result.score}%`;
-          document.getElementById("result-correct").textContent = `${result.correctAnswers} / ${result.totalQuestions} Correct`;
-          if (typeof result.totalTimeSeconds === "number" && result.totalTimeSeconds >= 0) {
-            const secs = Math.round(result.totalTimeSeconds);
-            const mins = Math.floor(secs / 60);
-            const rem = secs % 60;
-            const timeEl = document.getElementById("result-time");
-            timeEl.textContent = `Time: ${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-            timeEl.style.display = "inline-flex";
+          if (result.terminatedByAdmin) {
+            document.getElementById("result-score").textContent = "Ended by Proctor";
+            document.getElementById("result-score").className = "badge badge-red";
+            document.getElementById("result-correct").textContent = result.reason || "Terminated by admin";
+            document.getElementById("result-correct").className = "badge badge-amber";
+          } else {
+            document.getElementById("result-score").textContent = `Score: ${result.score ?? 0}%`;
+            document.getElementById("result-correct").textContent = `${result.correctAnswers ?? 0} / ${result.totalQuestions ?? 0} Correct`;
+            if (typeof result.totalTimeSeconds === "number" && result.totalTimeSeconds >= 0) {
+              const secs = Math.round(result.totalTimeSeconds);
+              const mins = Math.floor(secs / 60);
+              const rem = secs % 60;
+              const timeEl = document.getElementById("result-time");
+              timeEl.textContent = `Time: ${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+              timeEl.style.display = "inline-flex";
+            }
           }
         }
       } catch {}

@@ -102,6 +102,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     uploadData.append("AllowingKeyboard", allowKeyboardValue === "yes");
     uploadData.append("uniqueCode", uniqueCode);
 
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Creating Test...";
+    }
+
     try {
       const res = await fetch("/api/uploadTest", {
         method: "POST",
@@ -118,6 +124,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       const data = await res.json();
       if (!res.ok) {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Create & Publish Test";
+        }
         return showAlert(data.error || `Upload failed (HTTP ${res.status})`);
       }
 
@@ -127,6 +137,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       }, 700);
     } catch (err) {
       console.error("Upload error:", err);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Create & Publish Test";
+      }
       showAlert("Error uploading test. Please check your connection and try again.");
     }
   });

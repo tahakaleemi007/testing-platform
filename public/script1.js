@@ -17,6 +17,9 @@ let activeAttemptToken = null;
 let antiCheatInitialized = false;
 let progressSyncTimer = null;
 let heartbeatInterval = null;
+let inFlightSyncPromise = null;
+let cheatWarningTimer = null;
+let lastViolationAt = 0;
 
 const warningSound = new Audio(
   "https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg"
@@ -84,19 +87,23 @@ function clearLocalAttemptState(examName, attemptId) {
 
 async function syncProgressToServer({ keepalive = false } = {}) {
   if (!activeAttemptId || !activeAttemptToken || isSubmitting) return;
+  const req = fetch(`/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    keepalive,
+    body: JSON.stringify({
+      attemptToken: activeAttemptToken,
+      answers: userAnswers,
+      currentQuestionIndex: index,
+      cheatCount,
+    }),
+  }).catch(() => {});
+  inFlightSyncPromise = req;
   try {
-    await fetch(`/api/attempts/${encodeURIComponent(activeAttemptId)}/progress`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      keepalive,
-      body: JSON.stringify({
-        attemptToken: activeAttemptToken,
-        answers: userAnswers,
-        currentQuestionIndex: index,
-        cheatCount,
-      }),
-    });
-  } catch {}
+    await req;
+  } finally {
+    if (inFlightSyncPromise === req) inFlightSyncPromise = null;
+  }
 }
 
 function scheduleProgressSync() {
@@ -198,6 +205,14 @@ function handleAdminTermination(reason) {
   }
   const examName = exam?.name || localStorage.getItem("name") || "Quiz";
   clearLocalAttemptState(examName, activeAttemptId);
+  sessionStorage.setItem(
+    "lastQuizResult",
+    JSON.stringify({
+      examName,
+      terminatedByAdmin: true,
+      reason: reason || "Session ended by admin",
+    })
+  );
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
   }
@@ -353,6 +368,17 @@ async function tryResumeExistingAttempt() {
       return true;
     }
 
+    if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
+      await submitAnswers("Auto-submitted (cheat limit exceeded)");
+      return true;
+    }
+
+    if (window.ProctorClient && !window.ProctorClient.hasLiveTrack()) {
+      await window.ProctorClient
+        .requestCamera(document.getElementById("self-preview-video"))
+        .catch(() => {});
+    }
+
     startActiveQuizUI({
       remainingOverallSeconds: data.remainingOverallSeconds,
       activeQuestionElapsedSeconds: data.activeQuestionElapsedSeconds,
@@ -382,6 +408,8 @@ async function preloadExamMetadata() {
     titleEl.textContent = "No Quiz Selected";
     descEl.textContent = "Please choose a live quiz from the Browse Tests page first.";
     startBtn.disabled = true;
+    const gate = document.getElementById("camera-consent-card");
+    if (gate) gate.style.display = "none";
     showSetupError("No quiz selected. Go to Browse Tests to pick a quiz.");
     return;
   }
@@ -395,6 +423,8 @@ async function preloadExamMetadata() {
       titleEl.textContent = data.name;
       descEl.textContent = "This quiz is currently paused.";
       startBtn.disabled = true;
+      const gate = document.getElementById("camera-consent-card");
+      if (gate) gate.style.display = "none";
       showSetupError("This quiz is not live right now.");
       return;
     }
@@ -437,6 +467,8 @@ async function preloadExamMetadata() {
     titleEl.textContent = "Unable to Load Quiz";
     descEl.textContent = "";
     startBtn.disabled = true;
+    const gate = document.getElementById("camera-consent-card");
+    if (gate) gate.style.display = "none";
     showSetupError("Could not fetch quiz details. Ensure the server and MongoDB are connected.");
   }
 }
@@ -609,18 +641,30 @@ async function submitAnswers(reason = "Manual submission") {
   isSubmitting = true;
   isLocked = true;
   clearInterval(timerInterval);
-  if (progressSyncTimer) clearTimeout(progressSyncTimer);
+  if (progressSyncTimer) {
+    clearTimeout(progressSyncTimer);
+    progressSyncTimer = null;
+  }
   if (heartbeatInterval) {
     clearInterval(heartbeatInterval);
     heartbeatInterval = null;
   }
+  if (window.ProctorClient?.setPaused) {
+    window.ProctorClient.setPaused(true);
+  }
   getUserAnswer();
+
+  // Wait for any in-flight progress PATCH to finish before submitting
+  if (inFlightSyncPromise) {
+    await inFlightSyncPromise.catch(() => {});
+  }
 
   const name = document.getElementById("name").value.trim();
   const candidateIdEl = document.getElementById("candidate-id");
   const candidateId = candidateIdEl ? candidateIdEl.value.trim() : "";
   const branch = document.getElementById("branch").value.trim();
-  const year = parseInt(document.getElementById("year").value, 10);
+  const parsedYear = parseInt(document.getElementById("year").value, 10);
+  const year = Number.isInteger(parsedYear) && parsedYear >= 1 && parsedYear <= 4 ? parsedYear : 1;
   const email = document.getElementById("email").value.trim();
   const uniqueCode = document.getElementById("unique-code").value.trim();
 
@@ -676,6 +720,9 @@ async function submitAnswers(reason = "Manual submission") {
   } catch (err) {
     isSubmitting = false;
     isLocked = false;
+    if (window.ProctorClient?.setPaused) {
+      window.ProctorClient.setPaused(false);
+    }
     alert(`Failed to submit quiz: ${err.message}`);
   }
 }
@@ -690,9 +737,10 @@ function updateCheatCounter() {
 function showCheatWarning() {
   const warning = document.getElementById("cheat-warning");
   if (warning) {
+    if (cheatWarningTimer) clearTimeout(cheatWarningTimer);
     warning.classList.add("show");
     warningSound.play().catch(() => {});
-    setTimeout(() => {
+    cheatWarningTimer = setTimeout(() => {
       warning.classList.remove("show");
     }, 3000);
   }
@@ -713,15 +761,23 @@ function reportCheating(reason) {
 
 function recordViolation(reason) {
   if (isLocked || isSubmitting) return;
+  const now = Date.now();
+  // Deduplicate simultaneous fullscreenchange + visibilitychange from a single Alt+Tab
+  if (now - lastViolationAt < 1200) return;
+  lastViolationAt = now;
+
   cheatCount++;
   updateCheatCounter();
   showCheatWarning();
   reportCheating(reason);
-  syncProgressToServer();
 
   if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
+    // Submit directly without firing a competing progress PATCH
     submitAnswers(`Auto-submitted (${reason})`);
+    return;
   }
+
+  syncProgressToServer();
 }
 
 function requestFullscreen() {

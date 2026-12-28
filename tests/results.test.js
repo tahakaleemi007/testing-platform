@@ -525,4 +525,51 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     assert.equal(res.json.activeAttempts[0].attemptToken, undefined);
     assert.equal(res.text.includes("secret-token-123"), false);
   });
+
+  it("recovers from Mongoose VersionError on auto-submit after cheating attempt", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Cheat Auto User",
+        branch: "CSE",
+        year: 2,
+        email: "cheatauto@example.com",
+        uniqueCode: "SCI2026",
+        examName: "Sample Science Quiz",
+        cameraActive: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+
+    const origSave = AttemptSession.prototype.save;
+    let firstSave = true;
+    AttemptSession.prototype.save = async function () {
+      if (firstSave && this.status === "submitted") {
+        firstSave = false;
+        const err = new Error("Version mismatch");
+        err.name = "VersionError";
+        throw err;
+      }
+      return origSave.call(this);
+    };
+
+    try {
+      const subRes = await requestJson("POST", "/api/attempts/submit", {
+        body: {
+          attemptId,
+          attemptToken,
+          answers: [["b"], [], []],
+          cheatCount: 3,
+          reason: "Auto-submitted (Exited fullscreen)",
+        },
+      });
+      assert.equal(subRes.status, 200);
+      assert.equal(subRes.json.marksScored, 1);
+      assert.equal(responsesStore.size, 1);
+      const saved = Array.from(responsesStore.values())[0];
+      assert.equal(saved.cheatCount, 3);
+      assert.equal(saved.submissionReason, "Auto-submitted (Exited fullscreen)");
+    } finally {
+      AttemptSession.prototype.save = origSave;
+    }
+  });
 });

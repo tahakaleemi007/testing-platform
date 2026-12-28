@@ -92,7 +92,7 @@
 
         wrapper.querySelector("button").addEventListener("click", () => {
           localStorage.setItem("name", data.name);
-          window.location.href = `/index.html?id=${encodeURIComponent(data._id)}`;
+          window.location.href = `/index.html?id=${encodeURIComponent(data._id)}&name=${encodeURIComponent(data.name)}`;
         });
         return wrapper;
       }

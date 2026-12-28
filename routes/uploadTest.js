@@ -59,10 +59,22 @@ router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
       return res.status(400).json({ error: "No file uploaded." });
     }
 
-    // Validate cheat count
-    const parsedCheatCount = parseInt(cheatCount);
-    if (cheatCount && (isNaN(parsedCheatCount) || parsedCheatCount < 0)) {
+    const parsedCheatCount = parseInt(cheatCount, 10);
+    if (cheatCount !== undefined && cheatCount !== "" && (isNaN(parsedCheatCount) || parsedCheatCount < 0)) {
+      await fs.unlink(req.file.path).catch(() => {});
       return res.status(400).json({ error: "Cheat count must be a non-negative number." });
+    }
+
+    const parsedOverall = overallDuration ? parseInt(overallDuration, 10) : null;
+    if (overallDuration && (isNaN(parsedOverall) || parsedOverall <= 0)) {
+      await fs.unlink(req.file.path).catch(() => {});
+      return res.status(400).json({ error: "Overall duration must be a positive number." });
+    }
+
+    const parsedPerQ = perQuestionDuration ? parseInt(perQuestionDuration, 10) : null;
+    if (perQuestionDuration && (isNaN(parsedPerQ) || parsedPerQ <= 0)) {
+      await fs.unlink(req.file.path).catch(() => {});
+      return res.status(400).json({ error: "Per-question duration must be a positive number." });
     }
 
     let jsonString = "";
@@ -134,8 +146,16 @@ router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
           }
         });
 
+        if (questions.length === 0) {
+          await fs.unlink(req.file.path).catch(() => {});
+          return res.status(400).json({
+            error: "No valid questions found in PDF. Use Q1: ... a) ... Answer: ... format.",
+          });
+        }
+
         jsonString = JSON.stringify(questions);
       } else {
+        await fs.unlink(req.file.path).catch(() => {});
         return res
           .status(400)
           .json({ error: "Unsupported file type. Only JSON and PDF are allowed." });
@@ -150,12 +170,12 @@ router.post("/", requireAdmin, upload.single("json"), async (req, res) => {
       filePath: req.file.path,
       fileType: req.file.mimetype,
       json: jsonString,
-      overallDuration: overallDuration ? parseInt(overallDuration) : null,
-      perQuestionDuration: perQuestionDuration ? parseInt(perQuestionDuration) : null,
+      overallDuration: parsedOverall,
+      perQuestionDuration: parsedPerQ,
       Rules,
       uniqueCode: uniqueCode.trim(),
       AllowingKeyboard: AllowingKeyboard === "true" || AllowingKeyboard === "yes",
-      cheatCount: cheatCount ? parseInt(cheatCount) : 0,
+      cheatCount: !isNaN(parsedCheatCount) && parsedCheatCount >= 0 ? parsedCheatCount : 0,
       isLive: true,
     });
 

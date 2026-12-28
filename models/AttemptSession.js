@@ -130,6 +130,7 @@ const attemptSessionSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
+    versionKey: false,
   }
 );
 

@@ -221,7 +221,7 @@
               const liveLink = document.getElementById("live-monitor-link");
               if (liveLink) {
                 const count = liveData.count ?? 0;
-                liveLink.textContent = count > 0 ? `Live Now (${count})` : "Live Attempts (0)";
+                liveLink.textContent = count > 0 ? `Live Monitoring (${count})` : "Live Monitoring (0)";
                 if (count > 0) liveLink.className = "btn btn-success btn-sm";
               }
             }

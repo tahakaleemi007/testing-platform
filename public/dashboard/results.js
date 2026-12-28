@@ -589,7 +589,12 @@ function clearFilters() {
   document.getElementById("filter-max-time").value = "";
   document.getElementById("filter-sort").value = "date:desc";
 
+  if (window.location.search) {
+    window.history.replaceState({}, "", window.location.pathname);
+  }
+
   fetchResults();
+  fetchLiveAttempts();
 }
 
 function bindFilterListeners() {

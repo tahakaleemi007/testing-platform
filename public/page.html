@@ -115,7 +115,7 @@
 
             card.querySelector("button").addEventListener("click", () => {
               localStorage.setItem("name", test.name);
-              window.location.href = `/index.html?id=${encodeURIComponent(test._id)}`;
+              window.location.href = `/index.html?id=${encodeURIComponent(test._id)}&name=${encodeURIComponent(test.name)}`;
             });
 
             container.appendChild(card);

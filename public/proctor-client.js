@@ -6,6 +6,7 @@
   let reconnectAttempt = 0;
   let isDisconnected = false;
   let isStopped = true;
+  let isPaused = false;
 
   let currentAttemptId = null;
   let currentAttemptToken = null;
@@ -280,7 +281,7 @@
   }
 
   async function sendStatusHeartbeat(cameraStatus, connectionHealth) {
-    if (!currentAttemptId || !currentAttemptToken || isStopped) return;
+    if (!currentAttemptId || !currentAttemptToken || isStopped || isPaused) return;
     try {
       const res = await fetch("/api/proctor/status", {
         method: "POST",
@@ -467,12 +468,17 @@
     cachedIceServers = null;
   }
 
+  function setPaused(paused) {
+    isPaused = Boolean(paused);
+  }
+
   global.ProctorClient = {
     requestCamera,
     manualReconnect,
     hasLiveTrack,
     describeCameraError,
     startSession,
+    setPaused,
     stop,
   };
 })(window);

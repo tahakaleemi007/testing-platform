@@ -93,7 +93,7 @@ router.post("/start", async (req, res) => {
       status: "in_progress",
     });
 
-    if (existing) {
+    if (existing && !existing.proctor?.terminated) {
       if (!Array.isArray(existing.questionTimeMs) || existing.questionTimeMs.length !== totalQuestions) {
         existing.questionTimeMs = new Array(totalQuestions).fill(0);
       }
@@ -374,30 +374,46 @@ async function completeAttemptSession(
 
   await studentResponse.save();
 
-  session.status = "submitted";
-  session.submittedAt = now;
-  session.answers = graded.normalizedAnswers;
-  session.cheatCount = finalCheatCount;
-  session.studentResponseId = studentResponse._id;
-  if (!session.proctor) session.proctor = {};
-  session.proctor.cameraStatus = "stopped";
-  session.proctor.cameraUpdatedAt = now;
-  session.proctor.connectionHealth = "offline";
-  session.proctor.latestFrame = null; // Never retain webcam frames after exam ends
-  session.proctor.webrtc = {
-    viewerId: "",
-    focusId: "",
-    offer: null,
-    answer: null,
-    adminCandidates: [],
-    studentCandidates: [],
-    updatedAt: now,
+  const applyFinalSessionFields = (target) => {
+    target.status = "submitted";
+    target.submittedAt = now;
+    target.answers = graded.normalizedAnswers;
+    target.cheatCount = finalCheatCount;
+    target.studentResponseId = studentResponse._id;
+    if (!target.proctor) target.proctor = {};
+    target.proctor.cameraStatus = "stopped";
+    target.proctor.cameraUpdatedAt = now;
+    target.proctor.connectionHealth = "offline";
+    target.proctor.latestFrame = null; // Never retain webcam frames after exam ends
+    target.proctor.webrtc = {
+      viewerId: "",
+      focusId: "",
+      offer: null,
+      answer: null,
+      adminCandidates: [],
+      studentCandidates: [],
+      updatedAt: now,
+    };
+    if (terminatedByAdmin) {
+      target.proctor.terminated = true;
+      target.proctor.terminationReason = finalTerminationReason;
+    }
   };
-  if (terminatedByAdmin) {
-    session.proctor.terminated = true;
-    session.proctor.terminationReason = finalTerminationReason;
+
+  applyFinalSessionFields(session);
+  try {
+    await session.save();
+  } catch (saveErr) {
+    if (saveErr && saveErr.name === "VersionError") {
+      const latest = await AttemptSession.findById(session._id);
+      if (latest) {
+        applyFinalSessionFields(latest);
+        await latest.save();
+      }
+    } else {
+      throw saveErr;
+    }
   }
-  await session.save();
 
   return { graded, totalTimeSeconds, studentResponse };
 }
