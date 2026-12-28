@@ -465,7 +465,26 @@ async function openAttemptDetail(attemptId) {
             })
             .join("");
 
-    modalBody.innerHTML = `${statsHtml}<h3 style="margin: 0 0 12px; font-size: 1.05rem">Question-by-Question Review</h3>${questionsHtml}`;
+    const proctorFlags = Array.isArray(a.proctorSummary?.flags) ? a.proctorSummary.flags : [];
+    const proctorHtml =
+      a.proctorSummary && (a.proctorSummary.flagged || a.proctorSummary.terminatedByAdmin || proctorFlags.length > 0)
+        ? `
+          <div class="card-subtle" style="margin-bottom: 18px; padding: 12px 16px; border-color: #fecaca; background: #fef2f2;">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 6px">
+              ${a.proctorSummary.flagged ? '<span class="badge badge-amber">Flagged by Admin</span>' : ""}
+              ${a.proctorSummary.terminatedByAdmin ? '<span class="badge badge-red">Terminated by Admin</span>' : ""}
+              <span style="font-size: 0.82rem; color: var(--text-muted)">Camera Disconnects: ${a.proctorSummary.cameraDisconnectCount ?? 0}</span>
+            </div>
+            ${proctorFlags
+              .map(
+                (f) => `<div style="font-size: 0.84rem; color: var(--text)">· ${escapeHtml(formatDateTime(f.flaggedAt))}: ${escapeHtml(f.note || "Flagged")}</div>`
+              )
+              .join("")}
+          </div>
+        `
+        : "";
+
+    modalBody.innerHTML = `${statsHtml}${proctorHtml}<h3 style="margin: 0 0 12px; font-size: 1.05rem">Question-by-Question Review</h3>${questionsHtml}`;
   } catch (err) {
     modalBody.innerHTML = `<div class="alert alert-error show">${escapeHtml(err.message)}</div>`;
   }

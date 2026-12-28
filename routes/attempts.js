@@ -54,10 +54,16 @@ function flushActiveQuestionTime(session, now = new Date()) {
 // Start or resume an active student attempt session
 router.post("/start", async (req, res) => {
   try {
-    const { name, candidateId, branch, year, email, uniqueCode, examName } = req.body || {};
+    const { name, candidateId, branch, year, email, uniqueCode, examName, cameraGranted } =
+      req.body || {};
 
     if (!name || !branch || !year || !email || !uniqueCode || !examName) {
       return res.status(400).json({ error: "Missing required fields." });
+    }
+    if (cameraGranted === false) {
+      return res.status(403).json({
+        error: "Camera permission and proctoring consent are required before starting the exam.",
+      });
     }
     if (typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ error: "Invalid email format." });
@@ -99,6 +105,12 @@ router.post("/start", async (req, res) => {
         existing.candidateId = candidateId.trim();
       }
       existing.lastSavedAt = now;
+      if (!existing.proctor) existing.proctor = {};
+      if (cameraGranted === true) {
+        existing.proctor.cameraStatus = "live";
+        existing.proctor.cameraUpdatedAt = now;
+        existing.proctor.connectionHealth = "good";
+      }
       await existing.save();
 
       const remainingOverallSeconds = computeRemainingOverallSeconds(exam, existing.startedAt, now);
@@ -139,6 +151,16 @@ router.post("/start", async (req, res) => {
       answers: sanitizeAnswerArray([], totalQuestions),
       cheatCount: 0,
       status: "in_progress",
+      proctor: {
+        cameraStatus: cameraGranted === true ? "live" : "pending",
+        cameraUpdatedAt: now,
+        connectionHealth: "good",
+        latestFrame: null,
+        flagged: false,
+        flags: [],
+        warnings: [],
+        terminated: false,
+      },
     });
 
     await session.save();
@@ -280,6 +302,105 @@ async function handleProgressUpdate(req, res) {
 router.patch("/:attemptId/progress", handleProgressUpdate);
 router.post("/:attemptId/progress", handleProgressUpdate);
 
+async function completeAttemptSession(
+  session,
+  exam,
+  { answers, cheatCount, candidateId, reason, terminatedByAdmin = false, terminationReason = "" } = {}
+) {
+  const now = new Date();
+  const questions = normalizeQuestions(exam.json);
+  if (!Array.isArray(session.questionTimeMs) || session.questionTimeMs.length !== questions.length) {
+    session.questionTimeMs = new Array(questions.length).fill(0);
+  }
+  flushActiveQuestionTime(session, now);
+
+  const finalAnswers = Array.isArray(answers) ? answers : session.answers;
+  const graded = gradeAttempt({
+    questions,
+    answers: finalAnswers,
+    questionTimeMs: session.questionTimeMs,
+  });
+
+  const startedAt = session.startedAt ? new Date(session.startedAt) : now;
+  const totalTimeSeconds = Math.max(0, Math.round((now.getTime() - startedAt.getTime()) / 1000));
+  const finalCheatCount = Math.max(
+    session.cheatCount || 0,
+    typeof cheatCount === "number" && cheatCount >= 0 ? Math.floor(cheatCount) : 0
+  );
+
+  const existingProctor = session.proctor || {};
+  const finalTerminationReason =
+    terminationReason || existingProctor.terminationReason || "";
+
+  const studentResponse = new StudentResponse({
+    name: session.name,
+    candidateId: session.candidateId || (typeof candidateId === "string" ? candidateId.trim() : ""),
+    branch: session.branch,
+    year: session.year,
+    email: session.email,
+    cheatCount: finalCheatCount,
+    score: graded.percentage,
+    answers: graded.normalizedAnswers,
+    examId: exam._id,
+    examName: exam.name,
+    attemptDate: startedAt,
+    timestamp: now,
+    startedAt,
+    submittedAt: now,
+    totalTimeSeconds,
+    totalQuestions: graded.totalQuestions,
+    attemptedCount: graded.attemptedCount,
+    correctCount: graded.correctCount,
+    wrongCount: graded.wrongCount,
+    skippedCount: graded.skippedCount,
+    marksScored: graded.marksScored,
+    totalMarks: graded.totalMarks,
+    percentage: graded.percentage,
+    submissionReason:
+      typeof reason === "string" && reason.trim()
+        ? reason.trim()
+        : terminatedByAdmin
+        ? "Terminated by admin"
+        : "Manual submission",
+    proctorSummary: {
+      flagged: Boolean(existingProctor.flagged),
+      flags: Array.isArray(existingProctor.flags) ? existingProctor.flags : [],
+      terminatedByAdmin: Boolean(terminatedByAdmin || existingProctor.terminated),
+      terminationReason: finalTerminationReason,
+      cameraDisconnectCount: Number(existingProctor.cameraDisconnectCount) || 0,
+    },
+    questionBreakdown: graded.questionBreakdown,
+  });
+
+  await studentResponse.save();
+
+  session.status = "submitted";
+  session.submittedAt = now;
+  session.answers = graded.normalizedAnswers;
+  session.cheatCount = finalCheatCount;
+  session.studentResponseId = studentResponse._id;
+  if (!session.proctor) session.proctor = {};
+  session.proctor.cameraStatus = "stopped";
+  session.proctor.cameraUpdatedAt = now;
+  session.proctor.connectionHealth = "offline";
+  session.proctor.latestFrame = null; // Never retain webcam frames after exam ends
+  session.proctor.webrtc = {
+    focusId: "",
+    offer: null,
+    answer: null,
+    adminCandidates: [],
+    studentCandidates: [],
+    updatedAt: now,
+  };
+  if (terminatedByAdmin) {
+    session.proctor.terminated = true;
+    session.proctor.terminationReason = finalTerminationReason;
+  }
+  await session.save();
+
+  return { graded, totalTimeSeconds, studentResponse };
+}
+
 async function finalizeAttemptSubmission(req, res) {
   try {
     const body = req.body || {};
@@ -329,62 +450,12 @@ async function finalizeAttemptSubmission(req, res) {
         return res.status(404).json({ error: "Exam not found." });
       }
 
-      const questions = normalizeQuestions(exam.json);
-      if (!Array.isArray(session.questionTimeMs) || session.questionTimeMs.length !== questions.length) {
-        session.questionTimeMs = new Array(questions.length).fill(0);
-      }
-      flushActiveQuestionTime(session, now);
-
-      const finalAnswers = Array.isArray(answers) ? answers : session.answers;
-      const graded = gradeAttempt({
-        questions,
-        answers: finalAnswers,
-        questionTimeMs: session.questionTimeMs,
+      const { graded, totalTimeSeconds } = await completeAttemptSession(session, exam, {
+        answers,
+        cheatCount,
+        candidateId,
+        reason,
       });
-
-      const startedAt = session.startedAt ? new Date(session.startedAt) : now;
-      const totalTimeSeconds = Math.max(0, Math.round((now.getTime() - startedAt.getTime()) / 1000));
-      const finalCheatCount = Math.max(
-        session.cheatCount || 0,
-        typeof cheatCount === "number" && cheatCount >= 0 ? Math.floor(cheatCount) : 0
-      );
-
-      const studentResponse = new StudentResponse({
-        name: session.name,
-        candidateId: session.candidateId || (typeof candidateId === "string" ? candidateId.trim() : ""),
-        branch: session.branch,
-        year: session.year,
-        email: session.email,
-        cheatCount: finalCheatCount,
-        score: graded.percentage,
-        answers: graded.normalizedAnswers,
-        examId: exam._id,
-        examName: exam.name,
-        attemptDate: startedAt,
-        timestamp: now,
-        startedAt,
-        submittedAt: now,
-        totalTimeSeconds,
-        totalQuestions: graded.totalQuestions,
-        attemptedCount: graded.attemptedCount,
-        correctCount: graded.correctCount,
-        wrongCount: graded.wrongCount,
-        skippedCount: graded.skippedCount,
-        marksScored: graded.marksScored,
-        totalMarks: graded.totalMarks,
-        percentage: graded.percentage,
-        submissionReason: typeof reason === "string" && reason.trim() ? reason.trim() : "Manual submission",
-        questionBreakdown: graded.questionBreakdown,
-      });
-
-      await studentResponse.save();
-
-      session.status = "submitted";
-      session.submittedAt = now;
-      session.answers = graded.normalizedAnswers;
-      session.cheatCount = finalCheatCount;
-      session.studentResponseId = studentResponse._id;
-      await session.save();
 
       return res.status(200).json({
         message: "Data submitted successfully.",
@@ -476,3 +547,4 @@ router.post("/submit", finalizeAttemptSubmission);
 
 module.exports = router;
 module.exports.finalizeAttemptSubmission = finalizeAttemptSubmission;
+module.exports.completeAttemptSession = completeAttemptSession;

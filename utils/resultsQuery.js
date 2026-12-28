@@ -60,6 +60,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
       percentage: doc.percentage ?? doc.score ?? 0,
       cheatCount: doc.cheatCount ?? 0,
       submissionReason: doc.submissionReason || "Manual submission",
+      proctorSummary: doc.proctorSummary || null,
       questionBreakdown: doc.questionBreakdown,
     };
   }
@@ -97,6 +98,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
         percentage: typeof doc.score === "number" ? doc.score : graded.percentage,
         cheatCount: doc.cheatCount ?? 0,
         submissionReason: doc.submissionReason || "Manual submission",
+        proctorSummary: doc.proctorSummary || null,
         questionBreakdown: graded.questionBreakdown,
       };
     }
@@ -132,6 +134,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
     percentage: doc.percentage ?? doc.score ?? 0,
     cheatCount: doc.cheatCount ?? 0,
     submissionReason: doc.submissionReason || "Manual submission",
+    proctorSummary: doc.proctorSummary || null,
     questionBreakdown: [],
   };
 }

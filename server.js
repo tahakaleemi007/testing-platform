@@ -10,6 +10,7 @@ const uploadTestRoutes = require("./routes/uploadTest");
 const examRoutes = require("./routes/exam");
 const attemptRoutes = require("./routes/attempts");
 const resultsRoutes = require("./routes/results");
+const proctorRoutes = require("./routes/proctor");
 const { finalizeAttemptSubmission } = require("./routes/attempts");
 const Exam = require("./models/Test");
 const { normalizeQuestions } = require("./utils/normalizeQuestions");
@@ -87,6 +88,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/exam", examRoutes);
 app.use("/api/attempts", attemptRoutes);
 app.use("/api/results", resultsRoutes);
+app.use("/api/proctor", proctorRoutes);
 
 ensureDbConnected();
 

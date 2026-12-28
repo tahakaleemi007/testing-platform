@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Live Monitoring · Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell-wide">
+      <header class="topbar">
+        <a class="brand" href="/page.html" style="text-decoration: none">
+          <div class="brand-mark">Q</div>
+          <span>Quiz Studio</span>
+        </a>
+        <nav class="topbar-nav">
+          <span id="user-badge" class="badge badge-blue">@admin</span>
+          <a class="btn btn-secondary btn-sm" href="/dashboard/dashboard.html">Tests</a>
+          <a class="btn btn-secondary btn-sm" href="/dashboard/results.html">Test Results</a>
+          <a class="btn btn-primary btn-sm" href="/create-test.html">+ New Test</a>
+          <button type="button" class="btn btn-danger btn-sm" id="logout-btn">Sign Out</button>
+        </nav>
+      </header>
+
+      <section class="card">
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 18px">
+          <div>
+            <h1 class="page-title" style="margin-bottom: 4px">Live Monitoring</h1>
+            <p class="page-subtitle" style="margin: 0">
+              Manually inspect active candidate webcam feeds, flag suspicious behavior, send warnings, or terminate sessions.
+            </p>
+          </div>
+          <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap">
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--text-muted); cursor: pointer">
+              <input type="checkbox" id="monitor-auto-refresh" checked />
+              Auto-refresh (2.5s)
+            </label>
+            <button type="button" class="btn btn-secondary btn-sm" id="monitor-refresh-btn">Refresh</button>
+          </div>
+        </div>
+
+        <div id="monitor-alert" class="alert"></div>
+
+        <!-- Filters & Search Toolbar -->
+        <div class="filter-panel">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 14px">
+            <div class="filter-pills" id="filter-pills">
+              <button type="button" class="filter-pill active" data-filter="all">
+                All (<span id="count-all">0</span>)
+              </button>
+              <button type="button" class="filter-pill" data-filter="live">
+                Live (<span id="count-live">0</span>)
+              </button>
+              <button type="button" class="filter-pill" data-filter="disconnected">
+                Disconnected (<span id="count-disconnected">0</span>)
+              </button>
+              <button type="button" class="filter-pill" data-filter="flagged">
+                Flagged (<span id="count-flagged">0</span>)
+              </button>
+            </div>
+          </div>
+
+          <div class="grid-2" style="gap: 12px">
+            <div>
+              <label class="field-label" for="monitor-search">Search Student</label>
+              <input
+                class="input"
+                id="monitor-search"
+                type="search"
+                placeholder="Search by name, student ID, or email..."
+              />
+            </div>
+            <div>
+              <label class="field-label" for="monitor-test-filter">Filter by Test</label>
+              <select class="select" id="monitor-test-filter">
+                <option value="">All Active Tests</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Loading / Empty / Grid -->
+        <div id="monitor-loading" class="card-subtle" style="text-align: center; padding: 36px; color: var(--text-subtle)">
+          Loading live monitoring sessions...
+        </div>
+
+        <div id="monitor-empty" class="card-subtle" style="display: none; text-align: center; padding: 40px">
+          <h3 style="margin: 0 0 6px; font-size: 1.1rem">No Active Exam Sessions</h3>
+          <p id="monitor-empty-msg" style="margin: 0 0 14px; color: var(--text-muted); font-size: 0.92rem">
+            When candidates start an exam and grant camera access, their live feeds will appear here.
+          </p>
+          <button type="button" class="btn btn-secondary btn-sm" id="monitor-clear-btn">Reset Filters</button>
+        </div>
+
+        <div id="monitor-grid" class="monitor-grid" style="display: none"></div>
+      </section>
+    </div>
+
+    <!-- Focus View Inspection Modal -->
+    <div id="focus-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="focus-title">
+      <div class="modal-panel" style="max-width: 920px">
+        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 14px">
+          <div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 6px">
+              <span id="focus-status-badge" class="badge badge-green">Live</span>
+              <span id="focus-stream-mode" class="badge badge-blue">Snapshot Stream</span>
+            </div>
+            <h2 id="focus-title" style="margin: 0 0 2px; font-size: 1.35rem">Candidate Name</h2>
+            <p id="focus-subtitle" style="margin: 0; font-size: 0.88rem; color: var(--text-muted)"></p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="close-focus-btn">Close</button>
+        </div>
+
+        <div class="grid-2" style="align-items: start; gap: 18px">
+          <div>
+            <div
+              style="
+                position: relative;
+                width: 100%;
+                aspect-ratio: 4 / 3;
+                background: #0f172a;
+                border-radius: 12px;
+                overflow: hidden;
+                border: 1px solid var(--border-strong);
+                display: flex;
+                align-items: center;
+                justify-content: center;
+              "
+            >
+              <video
+                id="focus-webrtc-video"
+                autoplay
+                playsinline
+                muted
+                style="display: none; width: 100%; height: 100%; object-fit: cover"
+              ></video>
+              <img
+                id="focus-snapshot-img"
+                alt="Candidate webcam snapshot"
+                style="display: none; width: 100%; height: 100%; object-fit: cover"
+              />
+              <div id="focus-feed-placeholder" class="monitor-feed-placeholder">
+                Waiting for camera feed...
+              </div>
+              <div id="focus-feed-timestamp" class="monitor-feed-time" style="display: none"></div>
+            </div>
+
+            <div class="card-subtle" style="margin-top: 12px; padding: 12px 14px; font-size: 0.84rem; display: grid; gap: 6px" id="focus-meta"></div>
+          </div>
+
+          <div style="display: grid; gap: 14px">
+            <!-- Flag Form -->
+            <div class="card-subtle" style="padding: 14px 16px">
+              <h3 style="margin: 0 0 8px; font-size: 0.98rem">Flag for Malpractice</h3>
+              <div class="field" style="margin-bottom: 10px">
+                <input
+                  class="input"
+                  id="focus-flag-note"
+                  type="text"
+                  placeholder="Optional admin note (e.g. looking at phone)"
+                />
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm btn-block" id="focus-flag-btn">
+                Save Malpractice Flag
+              </button>
+            </div>
+
+            <!-- Send Warning Form -->
+            <div class="card-subtle" style="padding: 14px 16px">
+              <h3 style="margin: 0 0 8px; font-size: 0.98rem">Send Real-Time Warning</h3>
+              <div class="field" style="margin-bottom: 10px">
+                <input
+                  class="input"
+                  id="focus-warn-input"
+                  type="text"
+                  placeholder="e.g. Keep your eyes on the screen and camera uncovered."
+                />
+              </div>
+              <button type="button" class="btn btn-primary btn-sm btn-block" id="focus-warn-btn">
+                Send Warning Popup
+              </button>
+            </div>
+
+            <!-- End / Invalidate Session -->
+            <div class="card-subtle" style="padding: 14px 16px; border-color: #fecaca; background: #fef2f2">
+              <h3 style="margin: 0 0 6px; font-size: 0.98rem; color: var(--danger)">Moderation Action</h3>
+              <p style="margin: 0 0 10px; font-size: 0.82rem; color: var(--text-muted)">
+                Immediately terminate this candidate's exam session and lock further answers.
+              </p>
+              <button type="button" class="btn btn-danger btn-sm btn-block" id="focus-terminate-btn">
+                End / Invalidate Session
+              </button>
+            </div>
+
+            <div id="focus-flags-history" class="card-subtle" style="padding: 14px 16px; display: none"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirmation Modal for Terminating Session -->
+    <div id="confirm-terminate-modal" class="modal-backdrop" role="dialog" aria-modal="true" style="z-index: 1100">
+      <div class="modal-panel" style="max-width: 440px">
+        <span class="badge badge-red" style="margin-bottom: 10px">Confirm Termination</span>
+        <h2 style="margin: 0 0 8px; font-size: 1.25rem">End Candidate Session?</h2>
+        <p id="confirm-terminate-desc" style="margin: 0 0 12px; color: var(--text-muted); font-size: 0.9rem">
+          This will immediately end the attempt and submit their current answers.
+        </p>
+        <div class="field">
+          <label class="field-label" for="terminate-reason-input">Reason (optional)</label>
+          <input
+            class="input"
+            id="terminate-reason-input"
+            type="text"
+            placeholder="e.g. Repeated malpractice observed on camera"
+          />
+        </div>
+        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px">
+          <button type="button" class="btn btn-secondary btn-sm" id="cancel-terminate-btn">Cancel</button>
+          <button type="button" class="btn btn-danger btn-sm" id="confirm-terminate-btn">End Session</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/dashboard/monitoring.js"></script>
+  </body>
+</html>

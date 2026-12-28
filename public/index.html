@@ -34,6 +34,23 @@
       </div>
     </div>
 
+    <!-- Admin Real-Time Warning Popup -->
+    <div
+      id="admin-warning-modal"
+      class="modal-backdrop"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="admin-warning-title"
+      style="z-index: 10000"
+    >
+      <div class="modal-panel" style="max-width: 440px; text-align: center">
+        <span class="badge badge-red" style="margin-bottom: 10px">Admin Proctor Alert</span>
+        <h2 id="admin-warning-title" style="margin: 0 0 8px; font-size: 1.3rem">Warning from Proctor</h2>
+        <p id="admin-warning-text" style="margin: 0 0 18px; color: var(--text); font-size: 0.98rem"></p>
+        <button id="admin-warning-ack-btn" type="button" class="btn btn-primary btn-block">I Understand</button>
+      </div>
+    </div>
+
     <div class="app-shell-narrow" style="max-width: 780px">
       <header class="topbar" id="quiz-topbar">
         <a class="brand" href="/page.html" style="text-decoration: none">
@@ -109,7 +126,43 @@
             </ul>
           </div>
 
-          <button type="submit" id="start-btn" class="btn btn-primary btn-block">Start Assessment</button>
+          <!-- Camera Consent & Permission Gate -->
+          <div id="camera-consent-card" class="card-subtle" style="margin: 20px 0">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px">
+              <div>
+                <h3 style="margin: 0 0 4px; font-size: 1rem">Live Camera Proctoring Consent *</h3>
+                <p style="margin: 0; font-size: 0.86rem; color: var(--text-muted)">
+                  Your webcam feed (video only, no audio) will be shared live with the admin strictly for manual malpractice review during this active session. Video is not permanently recorded.
+                </p>
+              </div>
+              <span id="camera-gate-badge" class="badge badge-amber">Permission Required</span>
+            </div>
+
+            <div id="camera-gate-error" class="alert alert-error" style="margin-bottom: 12px"></div>
+
+            <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
+              <video
+                id="setup-camera-preview"
+                autoplay
+                muted
+                playsinline
+                style="width: 156px; height: 112px; border-radius: 10px; background: #0f172a; object-fit: cover; border: 1px solid var(--border-strong); flex-shrink: 0"
+              ></video>
+              <div style="flex: 1; min-width: 200px">
+                <label style="display: flex; align-items: flex-start; gap: 8px; font-size: 0.88rem; color: var(--text); cursor: pointer; margin-bottom: 10px">
+                  <input type="checkbox" id="camera-consent-checkbox" style="margin-top: 3px" />
+                  <span>I consent to sharing my live webcam video with the admin during this exam.</span>
+                </label>
+                <button type="button" id="enable-camera-btn" class="btn btn-primary btn-sm">
+                  Enable Camera Access
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button type="submit" id="start-btn" class="btn btn-primary btn-block" disabled>
+            Allow Camera &amp; Consent to Start
+          </button>
         </form>
       </div>
 
@@ -131,6 +184,13 @@
 
         <div id="progress-bar-container" class="progress-track">
           <div id="progress-bar" class="progress-fill"></div>
+        </div>
+
+        <div id="camera-disconnect-banner" class="alert alert-error" style="margin-bottom: 14px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+            <span id="camera-disconnect-text">Camera disconnected! Attempting automatic reconnection...</span>
+            <button type="button" id="manual-reconnect-btn" class="btn btn-secondary btn-sm">Reconnect Camera</button>
+          </div>
         </div>
 
         <div id="cheat-warning" class="alert alert-error" style="text-align: center">
@@ -155,6 +215,13 @@
       </div>
     </div>
 
+    <!-- Minimal Corner Self-Preview -->
+    <div id="proctor-self-preview" class="camera-pip" style="display: none">
+      <video id="self-preview-video" autoplay muted playsinline></video>
+      <div id="self-preview-status" class="camera-pip-status">Camera Live</div>
+    </div>
+
+    <script src="/proctor-client.js"></script>
     <script src="/script1.js"></script>
   </body>
 </html>

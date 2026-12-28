@@ -82,6 +82,50 @@ const attemptSessionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "StudentResponse",
     },
+    proctor: {
+      cameraStatus: {
+        type: String,
+        enum: ["pending", "live", "disconnected", "stopped"],
+        default: "pending",
+      },
+      cameraUpdatedAt: { type: Date },
+      cameraDisconnectCount: { type: Number, default: 0 },
+      connectionHealth: {
+        type: String,
+        enum: ["good", "degraded", "offline"],
+        default: "good",
+      },
+      latestFrame: { type: String, default: null },
+      frameUpdatedAt: { type: Date },
+      flagged: { type: Boolean, default: false },
+      flags: [
+        {
+          flaggedAt: { type: Date, default: Date.now },
+          note: { type: String, default: "" },
+          flaggedBy: { type: String, default: "admin" },
+          _id: false,
+        },
+      ],
+      warnings: [
+        {
+          id: { type: String, required: true },
+          message: { type: String, required: true },
+          sentAt: { type: Date, default: Date.now },
+          acknowledgedAt: { type: Date, default: null },
+          _id: false,
+        },
+      ],
+      terminated: { type: Boolean, default: false },
+      terminationReason: { type: String, default: "" },
+      webrtc: {
+        focusId: { type: String, default: "" },
+        offer: { type: mongoose.Schema.Types.Mixed, default: null },
+        answer: { type: mongoose.Schema.Types.Mixed, default: null },
+        adminCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] },
+        studentCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] },
+        updatedAt: { type: Date },
+      },
+    },
   },
   {
     timestamps: true,

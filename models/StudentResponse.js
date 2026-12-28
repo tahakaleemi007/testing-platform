@@ -125,6 +125,20 @@ const studentResponseSchema = new mongoose.Schema(
       type: String,
       default: "Manual submission",
     },
+    proctorSummary: {
+      flagged: { type: Boolean, default: false },
+      flags: [
+        {
+          flaggedAt: { type: Date },
+          note: { type: String, default: "" },
+          flaggedBy: { type: String, default: "admin" },
+          _id: false,
+        },
+      ],
+      terminatedByAdmin: { type: Boolean, default: false },
+      terminationReason: { type: String, default: "" },
+      cameraDisconnectCount: { type: Number, default: 0 },
+    },
     questionBreakdown: {
       type: [questionBreakdownSchema],
       default: [],

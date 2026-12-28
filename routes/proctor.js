@@ -1,0 +1,625 @@
+const express = require("express");
+const crypto = require("crypto");
+const jwt = require("jsonwebtoken");
+const Exam = require("../models/Test");
+const AttemptSession = require("../models/AttemptSession");
+const { requireAdmin, getJwtSecret } = require("./auth");
+const { completeAttemptSession } = require("./attempts");
+
+const router = express.Router();
+
+const MAX_FRAME_BYTES = 95000; // ~70 KB compressed JPEG
+const RECENT_SUBMITTED_WINDOW_MS = 15 * 60 * 1000;
+
+function getIceServers() {
+  const servers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ];
+  // Optional TURN credentials for candidates behind strict school/corporate NATs
+  if (process.env.TURN_URL && String(process.env.TURN_URL).trim()) {
+    const turnConfig = { urls: String(process.env.TURN_URL).trim() };
+    if (process.env.TURN_USERNAME) turnConfig.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) turnConfig.credential = process.env.TURN_CREDENTIAL;
+    servers.push(turnConfig);
+  }
+  return servers;
+}
+
+function isValidAdminRequest(req) {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader !== "string" || !authHeader.trim()) return false;
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim();
+  try {
+    const decoded = jwt.verify(token, getJwtSecret());
+    return Boolean(decoded && decoded.role === "admin" && decoded.username === "admin");
+  } catch {
+    return false;
+  }
+}
+
+async function verifyStudentSession(attemptId, attemptToken) {
+  if (!attemptId || !attemptToken) return null;
+  const session = await AttemptSession.findById(attemptId);
+  if (!session || session.attemptToken !== attemptToken) return null;
+  return session;
+}
+
+function getPendingWarnings(proctor) {
+  if (!proctor || !Array.isArray(proctor.warnings)) return [];
+  return proctor.warnings
+    .filter((w) => w && !w.acknowledgedAt)
+    .map((w) => ({ id: w.id, message: w.message, sentAt: w.sentAt }));
+}
+
+function deriveStatusBadge(doc, nowMs = Date.now()) {
+  const proctor = doc.proctor || {};
+  if (proctor.terminated || doc.status === "submitted") {
+    return "Submitted";
+  }
+  if (proctor.flagged) {
+    return "Flagged";
+  }
+  if (proctor.cameraStatus === "disconnected") {
+    return "Disconnected";
+  }
+  const lastSavedMs = doc.lastSavedAt ? new Date(doc.lastSavedAt).getTime() : 0;
+  const frameMs = proctor.frameUpdatedAt ? new Date(proctor.frameUpdatedAt).getTime() : 0;
+  const latestActivity = Math.max(lastSavedMs, frameMs);
+  if (latestActivity > 0 && nowMs - latestActivity > 20000 && proctor.cameraStatus !== "live") {
+    return "Disconnected";
+  }
+  return "Live";
+}
+
+function formatSessionForAdmin(rawDoc, { includeFrame = true, includeDetail = false } = {}) {
+  const doc =
+    rawDoc && typeof rawDoc.toObject === "function" ? rawDoc.toObject() : { ...rawDoc };
+  const proctor = doc.proctor || {};
+  const nowMs = Date.now();
+  const answers = Array.isArray(doc.answers) ? doc.answers : [];
+  const totalQuestions = Array.isArray(doc.questionTimeMs)
+    ? doc.questionTimeMs.length
+    : answers.length;
+  const answeredCount = answers.filter((a) => Array.isArray(a) && a.length > 0).length;
+  const startedAtMs = doc.startedAt ? new Date(doc.startedAt).getTime() : nowMs;
+  const elapsedSeconds = Math.max(0, Math.round((nowMs - startedAtMs) / 1000));
+  const frameAgeSeconds = proctor.frameUpdatedAt
+    ? Math.max(0, Math.round((nowMs - new Date(proctor.frameUpdatedAt).getTime()) / 1000))
+    : null;
+
+  let connectionHealth = proctor.connectionHealth || "good";
+  if (doc.status === "submitted" || proctor.terminated) {
+    connectionHealth = "offline";
+  } else if (proctor.cameraStatus === "disconnected") {
+    connectionHealth = "offline";
+  } else if (frameAgeSeconds !== null && frameAgeSeconds > 12) {
+    connectionHealth = "degraded";
+  }
+
+  const statusBadge = deriveStatusBadge(doc, nowMs);
+
+  const summary = {
+    _id: String(doc._id || ""),
+    name: doc.name || "Unknown",
+    candidateId: doc.candidateId || "",
+    email: doc.email || "",
+    branch: doc.branch || "",
+    year: doc.year ?? null,
+    examName: doc.examName || "Unknown Test",
+    sessionStatus: doc.status || "in_progress",
+    statusBadge,
+    cameraStatus: proctor.cameraStatus || "pending",
+    connectionHealth,
+    startedAt: doc.startedAt || null,
+    submittedAt: doc.submittedAt || null,
+    lastSavedAt: doc.lastSavedAt || doc.startedAt || null,
+    frameUpdatedAt: proctor.frameUpdatedAt || null,
+    frameAgeSeconds,
+    elapsedSeconds,
+    currentQuestion: (Number.isInteger(doc.activeQuestionIndex) ? doc.activeQuestionIndex : 0) + 1,
+    answeredCount,
+    totalQuestions,
+    cheatCount: doc.cheatCount ?? 0,
+    cameraDisconnectCount: proctor.cameraDisconnectCount ?? 0,
+    flagged: Boolean(proctor.flagged),
+    flagCount: Array.isArray(proctor.flags) ? proctor.flags.length : 0,
+    terminated: Boolean(proctor.terminated),
+    terminationReason: proctor.terminationReason || "",
+    latestFrame: includeFrame ? proctor.latestFrame || null : null,
+  };
+
+  if (includeDetail) {
+    summary.flags = Array.isArray(proctor.flags) ? proctor.flags : [];
+    summary.warnings = Array.isArray(proctor.warnings) ? proctor.warnings : [];
+  }
+
+  return summary;
+}
+
+// ---------- Student & Shared ICE Config Endpoint ----------
+
+router.get("/ice-config", async (req, res) => {
+  try {
+    if (isValidAdminRequest(req)) {
+      return res.json({ iceServers: getIceServers() });
+    }
+    const attemptId = req.query.attemptId || req.headers["x-attempt-id"];
+    const attemptToken = req.query.attemptToken || req.headers["x-attempt-token"];
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session || session.status !== "in_progress") {
+      return res.status(401).json({ error: "Authorization required for ICE configuration." });
+    }
+    return res.json({ iceServers: getIceServers() });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to load ICE config." });
+  }
+});
+
+// ---------- Student Proctor Endpoints (scoped strictly to own attemptToken) ----------
+
+// Upload compressed periodic JPEG snapshot (overwrites latest frame in-place)
+router.post("/frame", async (req, res) => {
+  try {
+    const { attemptId, attemptToken, frameDataUrl, cameraStatus, connectionHealth } = req.body || {};
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session) {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+
+    if (!session.proctor) session.proctor = {};
+    if (session.proctor.terminated || session.status !== "in_progress") {
+      return res.json({
+        ok: false,
+        terminated: Boolean(session.proctor.terminated),
+        terminationReason: session.proctor.terminationReason || "Session ended.",
+        pendingWarnings: [],
+      });
+    }
+
+    const now = new Date();
+    if (typeof frameDataUrl === "string" && frameDataUrl.length > 0) {
+      if (
+        !frameDataUrl.startsWith("data:image/jpeg;base64,") ||
+        frameDataUrl.length > MAX_FRAME_BYTES
+      ) {
+        return res.status(400).json({ error: "Invalid or oversized JPEG frame." });
+      }
+      session.proctor.latestFrame = frameDataUrl;
+      session.proctor.frameUpdatedAt = now;
+    }
+
+    if (cameraStatus === "live" || cameraStatus === "disconnected") {
+      session.proctor.cameraStatus = cameraStatus;
+      session.proctor.cameraUpdatedAt = now;
+    }
+    if (["good", "degraded", "offline"].includes(connectionHealth)) {
+      session.proctor.connectionHealth = connectionHealth;
+    } else if (cameraStatus === "live") {
+      session.proctor.connectionHealth = "good";
+    }
+    session.lastSavedAt = now;
+    await session.save();
+
+    const webrtc = session.proctor.webrtc || {};
+    const webrtcRequest =
+      webrtc.focusId && webrtc.offer && !webrtc.answer
+        ? {
+            focusId: webrtc.focusId,
+            offer: webrtc.offer,
+            adminCandidates: Array.isArray(webrtc.adminCandidates) ? webrtc.adminCandidates : [],
+          }
+        : null;
+
+    return res.json({
+      ok: true,
+      terminated: false,
+      pendingWarnings: getPendingWarnings(session.proctor),
+      webrtcRequest,
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+    console.error("Proctor frame error:", err.message);
+    return res.status(500).json({ error: "Failed to process proctor frame." });
+  }
+});
+
+// Update camera connection status immediately on track disconnect/reconnect
+router.post("/status", async (req, res) => {
+  try {
+    const { attemptId, attemptToken, cameraStatus, connectionHealth } = req.body || {};
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session) {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+
+    if (!session.proctor) session.proctor = {};
+    if (session.proctor.terminated || session.status !== "in_progress") {
+      return res.json({
+        ok: false,
+        terminated: Boolean(session.proctor.terminated),
+        terminationReason: session.proctor.terminationReason || "Session ended.",
+        pendingWarnings: [],
+      });
+    }
+
+    const now = new Date();
+    const prevStatus = session.proctor.cameraStatus;
+    if (["live", "disconnected", "stopped"].includes(cameraStatus)) {
+      session.proctor.cameraStatus = cameraStatus;
+      session.proctor.cameraUpdatedAt = now;
+      if (cameraStatus === "disconnected" && prevStatus !== "disconnected") {
+        session.proctor.cameraDisconnectCount =
+          (Number(session.proctor.cameraDisconnectCount) || 0) + 1;
+        session.proctor.connectionHealth = "offline";
+      } else if (cameraStatus === "live") {
+        session.proctor.connectionHealth = "good";
+      }
+    }
+    if (["good", "degraded", "offline"].includes(connectionHealth)) {
+      session.proctor.connectionHealth = connectionHealth;
+    }
+
+    session.lastSavedAt = now;
+    await session.save();
+
+    return res.json({
+      ok: true,
+      terminated: false,
+      pendingWarnings: getPendingWarnings(session.proctor),
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+    return res.status(500).json({ error: "Failed to update camera status." });
+  }
+});
+
+// Acknowledge delivered admin warning popups
+router.post("/warning-ack", async (req, res) => {
+  try {
+    const { attemptId, attemptToken, warningIds } = req.body || {};
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session) {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+
+    if (session.proctor && Array.isArray(session.proctor.warnings) && Array.isArray(warningIds)) {
+      const idSet = new Set(warningIds.map(String));
+      const now = new Date();
+      session.proctor.warnings.forEach((w) => {
+        if (w && idSet.has(String(w.id)) && !w.acknowledgedAt) {
+          w.acknowledgedAt = now;
+        }
+      });
+      await session.save();
+    }
+
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to acknowledge warnings." });
+  }
+});
+
+// Student WebRTC signaling response (answer + ICE candidates for Focus View)
+router.post("/student-signal", async (req, res) => {
+  try {
+    const { attemptId, attemptToken, focusId, answer, candidate } = req.body || {};
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session || session.status !== "in_progress") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+    if (!session.proctor || !session.proctor.webrtc || session.proctor.webrtc.focusId !== focusId) {
+      return res.status(409).json({ error: "Focus session is no longer active." });
+    }
+
+    if (answer) {
+      session.proctor.webrtc.answer = answer;
+    }
+    if (candidate) {
+      if (!Array.isArray(session.proctor.webrtc.studentCandidates)) {
+        session.proctor.webrtc.studentCandidates = [];
+      }
+      session.proctor.webrtc.studentCandidates.push(candidate);
+    }
+    session.proctor.webrtc.updatedAt = new Date();
+    await session.save();
+
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to save student WebRTC signal." });
+  }
+});
+
+// ---------- Admin Live Monitoring & Moderation Endpoints (requireAdmin enforced) ----------
+
+router.use(requireAdmin);
+
+router.get("/sessions", async (req, res) => {
+  try {
+    const filter = typeof req.query.filter === "string" ? req.query.filter.trim().toLowerCase() : "all";
+    const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
+    const testFilter = typeof req.query.test === "string" ? req.query.test.trim().toLowerCase() : "";
+
+    const rawSessions = await AttemptSession.find({});
+    const list = Array.isArray(rawSessions) ? rawSessions : [];
+    const nowMs = Date.now();
+
+    const relevant = list
+      .filter((s) => {
+        if (!s) return false;
+        if (s.status === "in_progress") return true;
+        const subMs = s.submittedAt ? new Date(s.submittedAt).getTime() : 0;
+        return subMs > 0 && nowMs - subMs <= RECENT_SUBMITTED_WINDOW_MS;
+      })
+      .map((s) => formatSessionForAdmin(s, { includeFrame: true, includeDetail: false }));
+
+    const testNames = Array.from(
+      new Set(relevant.map((s) => s.examName).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+
+    const bySearchAndTest = relevant.filter((s) => {
+      if (testFilter && String(s.examName || "").toLowerCase() !== testFilter) {
+        return false;
+      }
+      if (search) {
+        const hay = [s.name, s.candidateId, s.email, s._id]
+          .filter(Boolean)
+          .map((v) => String(v).toLowerCase());
+        if (!hay.some((h) => h.includes(search))) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const counts = {
+      all: bySearchAndTest.length,
+      live: bySearchAndTest.filter((s) => s.statusBadge === "Live").length,
+      disconnected: bySearchAndTest.filter((s) => s.statusBadge === "Disconnected").length,
+      flagged: bySearchAndTest.filter((s) => s.flagged).length,
+      submitted: bySearchAndTest.filter((s) => s.statusBadge === "Submitted").length,
+    };
+
+    const filtered = bySearchAndTest
+      .filter((s) => {
+        if (filter === "live") return s.statusBadge === "Live";
+        if (filter === "disconnected") return s.statusBadge === "Disconnected";
+        if (filter === "flagged") return s.flagged;
+        if (filter === "submitted") return s.statusBadge === "Submitted";
+        return true;
+      })
+      .sort((a, b) => {
+        const rank = (badge) =>
+          badge === "Flagged" ? 0 : badge === "Disconnected" ? 1 : badge === "Live" ? 2 : 3;
+        const rDiff = rank(a.statusBadge) - rank(b.statusBadge);
+        if (rDiff !== 0) return rDiff;
+        const aTime = a.lastSavedAt ? new Date(a.lastSavedAt).getTime() : 0;
+        const bTime = b.lastSavedAt ? new Date(b.lastSavedAt).getTime() : 0;
+        return bTime - aTime;
+      });
+
+    return res.json({
+      counts,
+      tests: testNames,
+      sessions: filtered,
+    });
+  } catch (err) {
+    console.error("Admin proctor sessions error:", err.message);
+    return res.status(500).json({ error: "Failed to fetch live monitoring sessions." });
+  }
+});
+
+router.get("/sessions/:attemptId", async (req, res) => {
+  try {
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    return res.json({
+      session: formatSessionForAdmin(session, { includeFrame: true, includeDetail: true }),
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    return res.status(500).json({ error: "Failed to fetch session details." });
+  }
+});
+
+router.post("/sessions/:attemptId/flag", async (req, res) => {
+  try {
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+
+    const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 500) : "";
+    if (!session.proctor) session.proctor = {};
+    if (!Array.isArray(session.proctor.flags)) session.proctor.flags = [];
+
+    session.proctor.flagged = true;
+    session.proctor.flags.push({
+      flaggedAt: new Date(),
+      note: note || "Flagged by admin during live review",
+      flaggedBy: req.admin.username,
+    });
+    await session.save();
+
+    return res.json({
+      success: true,
+      flagged: true,
+      flags: session.proctor.flags,
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    return res.status(500).json({ error: "Failed to flag session." });
+  }
+});
+
+router.post("/sessions/:attemptId/warn", async (req, res) => {
+  try {
+    const message = typeof req.body?.message === "string" ? req.body.message.trim().slice(0, 400) : "";
+    if (!message) {
+      return res.status(400).json({ error: "Warning message is required." });
+    }
+
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session || session.status !== "in_progress") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+
+    if (!session.proctor) session.proctor = {};
+    if (!Array.isArray(session.proctor.warnings)) session.proctor.warnings = [];
+
+    const warning = {
+      id: crypto.randomBytes(8).toString("hex"),
+      message,
+      sentAt: new Date(),
+      acknowledgedAt: null,
+    };
+    session.proctor.warnings.push(warning);
+    await session.save();
+
+    return res.json({ success: true, warning });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+    return res.status(500).json({ error: "Failed to send warning." });
+  }
+});
+
+router.post("/sessions/:attemptId/terminate", async (req, res) => {
+  try {
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 300)
+        : "Session terminated by admin for suspected malpractice.";
+
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+
+    if (session.status === "submitted") {
+      if (!session.proctor) session.proctor = {};
+      session.proctor.terminated = true;
+      session.proctor.terminationReason = reason;
+      session.proctor.latestFrame = null;
+      await session.save();
+      return res.json({ success: true, alreadySubmitted: true });
+    }
+
+    const exam = await Exam.findById(session.examId);
+    if (!exam) {
+      session.status = "submitted";
+      session.submittedAt = new Date();
+      if (!session.proctor) session.proctor = {};
+      session.proctor.terminated = true;
+      session.proctor.terminationReason = reason;
+      session.proctor.latestFrame = null;
+      session.proctor.cameraStatus = "stopped";
+      await session.save();
+      return res.json({ success: true });
+    }
+
+    await completeAttemptSession(session, exam, {
+      answers: session.answers,
+      cheatCount: session.cheatCount,
+      reason: `Terminated by admin (${reason})`,
+      terminatedByAdmin: true,
+      terminationReason: reason,
+    });
+
+    return res.json({ success: true });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    console.error("Terminate session error:", err.message);
+    return res.status(500).json({ error: "Failed to terminate session." });
+  }
+});
+
+// Admin WebRTC signaling for Focus View
+router.post("/sessions/:attemptId/signal", async (req, res) => {
+  try {
+    const { focusId, offer, candidate, close } = req.body || {};
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    if (!session.proctor) session.proctor = {};
+
+    if (close) {
+      session.proctor.webrtc = {
+        focusId: "",
+        offer: null,
+        answer: null,
+        adminCandidates: [],
+        studentCandidates: [],
+        updatedAt: new Date(),
+      };
+      await session.save();
+      return res.json({ ok: true });
+    }
+
+    if (!focusId || typeof focusId !== "string") {
+      return res.status(400).json({ error: "focusId is required." });
+    }
+
+    if (!session.proctor.webrtc || session.proctor.webrtc.focusId !== focusId) {
+      session.proctor.webrtc = {
+        focusId,
+        offer: offer || null,
+        answer: null,
+        adminCandidates: candidate ? [candidate] : [],
+        studentCandidates: [],
+        updatedAt: new Date(),
+      };
+    } else {
+      if (offer) session.proctor.webrtc.offer = offer;
+      if (candidate) {
+        if (!Array.isArray(session.proctor.webrtc.adminCandidates)) {
+          session.proctor.webrtc.adminCandidates = [];
+        }
+        session.proctor.webrtc.adminCandidates.push(candidate);
+      }
+      session.proctor.webrtc.updatedAt = new Date();
+    }
+
+    await session.save();
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to update WebRTC signaling." });
+  }
+});
+
+router.get("/sessions/:attemptId/signal", async (req, res) => {
+  try {
+    const session = await AttemptSession.findById(req.params.attemptId);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    const webrtc = session.proctor?.webrtc || {};
+    if (req.query.focusId && webrtc.focusId !== req.query.focusId) {
+      return res.json({ active: false, answer: null, studentCandidates: [] });
+    }
+    return res.json({
+      active: Boolean(webrtc.focusId),
+      focusId: webrtc.focusId || "",
+      answer: webrtc.answer || null,
+      studentCandidates: Array.isArray(webrtc.studentCandidates) ? webrtc.studentCandidates : [],
+    });
+  } catch (err) {
+    return res.status(500).json({ error: "Failed to read WebRTC signaling." });
+  }
+});
+
+module.exports = router;

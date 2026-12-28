@@ -119,6 +119,141 @@ function clearSetupError() {
   if (box) box.className = "alert";
 }
 
+function updateCameraGateButtonState() {
+  const startBtn = document.getElementById("start-btn");
+  const consentBox = document.getElementById("camera-consent-checkbox");
+  if (!startBtn) return;
+
+  const camReady = Boolean(window.ProctorClient?.hasLiveTrack());
+  const consented = Boolean(consentBox?.checked);
+  if (camReady && consented) {
+    startBtn.disabled = false;
+    startBtn.textContent = "Start Assessment";
+  } else {
+    startBtn.disabled = true;
+    startBtn.textContent = !camReady
+      ? "Allow Camera & Consent to Start"
+      : "Check Consent Box to Start";
+  }
+}
+
+function setupCameraConsentGate() {
+  const enableBtn = document.getElementById("enable-camera-btn");
+  const consentBox = document.getElementById("camera-consent-checkbox");
+  const badge = document.getElementById("camera-gate-badge");
+  const errBox = document.getElementById("camera-gate-error");
+  const previewVideo = document.getElementById("setup-camera-preview");
+
+  if (consentBox) {
+    consentBox.addEventListener("change", updateCameraGateButtonState);
+  }
+
+  if (enableBtn && window.ProctorClient) {
+    enableBtn.addEventListener("click", async () => {
+      if (errBox) {
+        errBox.className = "alert alert-error";
+        errBox.textContent = "";
+      }
+      enableBtn.disabled = true;
+      enableBtn.textContent = "Requesting Camera...";
+      try {
+        await window.ProctorClient.requestCamera(previewVideo);
+        if (badge) {
+          badge.textContent = "Camera Ready";
+          badge.className = "badge badge-green";
+        }
+        enableBtn.textContent = "Camera Enabled";
+        updateCameraGateButtonState();
+      } catch (err) {
+        if (badge) {
+          badge.textContent = "Permission Required";
+          badge.className = "badge badge-red";
+        }
+        if (errBox) {
+          errBox.textContent = err.message || "Camera access denied.";
+          errBox.className = "alert alert-error show";
+        }
+        enableBtn.disabled = false;
+        enableBtn.textContent = "Retry Camera Access";
+        updateCameraGateButtonState();
+      }
+    });
+  }
+
+  updateCameraGateButtonState();
+}
+
+function handleAdminTermination(reason) {
+  if (isSubmitting) return;
+  isSubmitting = true;
+  isLocked = true;
+  clearInterval(timerInterval);
+  if (progressSyncTimer) clearTimeout(progressSyncTimer);
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
+  if (window.ProctorClient) {
+    window.ProctorClient.stop();
+  }
+  const examName = exam?.name || localStorage.getItem("name") || "Quiz";
+  clearLocalAttemptState(examName, activeAttemptId);
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  }
+  alert(`Your exam session was ended by the admin.\nReason: ${reason || "Admin moderation"}`);
+  window.location.href = "/thankyou.html";
+}
+
+function showAdminWarningsPopup(warnings) {
+  const modal = document.getElementById("admin-warning-modal");
+  const textEl = document.getElementById("admin-warning-text");
+  if (!modal || !textEl || !Array.isArray(warnings) || warnings.length === 0) return;
+
+  textEl.textContent = warnings.map((w) => w.message).join(" · ");
+  modal.classList.add("open");
+  warningSound.play().catch(() => {});
+}
+
+function startProctorClientSession() {
+  if (!window.ProctorClient || !activeAttemptId || !activeAttemptToken) return;
+  const pip = document.getElementById("proctor-self-preview");
+  const videoEl = document.getElementById("self-preview-video");
+  const statusEl = document.getElementById("self-preview-status");
+  const banner = document.getElementById("camera-disconnect-banner");
+  const bannerText = document.getElementById("camera-disconnect-text");
+
+  if (pip) pip.style.display = "block";
+
+  window.ProctorClient.startSession({
+    attemptId: activeAttemptId,
+    attemptToken: activeAttemptToken,
+    previewVideoEl: videoEl,
+    onWarning: (warnings) => {
+      showAdminWarningsPopup(warnings);
+    },
+    onTerminate: (reason) => {
+      handleAdminTermination(reason);
+    },
+    onStatusUI: (state, msg) => {
+      if (statusEl) {
+        statusEl.textContent = state === "live" ? "Camera Live" : state === "disconnected" ? "Disconnected" : "Network Slow";
+        statusEl.className = `camera-pip-status${
+          state === "disconnected" ? " danger" : state === "degraded" ? " warning" : ""
+        }`;
+      }
+      if (banner) {
+        if (state === "disconnected") {
+          if (bannerText) bannerText.textContent = msg || "Camera disconnected! Attempting automatic reconnection...";
+          banner.className = "alert alert-error show";
+        } else {
+          banner.className = "alert alert-error";
+        }
+      }
+    },
+  });
+}
+
 function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSeconds } = {}) {
   keyBlock = true;
   document.getElementById("setup-container").style.display = "none";
@@ -129,6 +264,7 @@ function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSecon
   updateCheatCounter();
   showQuestion();
   setupAntiCheat();
+  startProctorClientSession();
   requestFullscreen().catch(() => {});
 
   if (heartbeatInterval) clearInterval(heartbeatInterval);
@@ -517,6 +653,9 @@ async function submitAnswers(reason = "Manual submission") {
     }
 
     clearLocalAttemptState(payload.examName, activeAttemptId);
+    if (window.ProctorClient) {
+      window.ProctorClient.stop();
+    }
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
@@ -621,10 +760,45 @@ function setupAntiCheat() {
   window.addEventListener("copy", (e) => e.preventDefault());
   window.addEventListener("paste", (e) => e.preventDefault());
   window.addEventListener("contextmenu", (e) => e.preventDefault());
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && keyBlock && !isLocked && !isSubmitting) {
+      recordViolation("Tab switch / window minimized");
+    }
+  });
+
+  const ackBtn = document.getElementById("admin-warning-ack-btn");
+  if (ackBtn) {
+    ackBtn.addEventListener("click", () => {
+      document.getElementById("admin-warning-modal")?.classList.remove("open");
+    });
+  }
+
+  const manualReconnectBtn = document.getElementById("manual-reconnect-btn");
+  if (manualReconnectBtn) {
+    manualReconnectBtn.addEventListener("click", async () => {
+      if (!window.ProctorClient) return;
+      manualReconnectBtn.disabled = true;
+      manualReconnectBtn.textContent = "Reconnecting...";
+      try {
+        await window.ProctorClient.manualReconnect(
+          document.getElementById("self-preview-video")
+        );
+      } catch (err) {
+        alert(err.message || "Could not reconnect camera.");
+      } finally {
+        manualReconnectBtn.disabled = false;
+        manualReconnectBtn.textContent = "Reconnect Camera";
+      }
+    });
+  }
+
   window.addEventListener("pagehide", () => {
     getUserAnswer();
     saveLocalDraftAnswers();
     syncProgressToServer({ keepalive: true });
+    if (window.ProctorClient) {
+      window.ProctorClient.stop();
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -644,6 +818,7 @@ function setupAntiCheat() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  setupCameraConsentGate();
   preloadExamMetadata();
 
   const form = document.getElementById("user-form");
@@ -653,6 +828,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (!exam || !questions.length) {
       return showSetupError("Quiz data is not loaded.");
+    }
+
+    const consentChecked = Boolean(document.getElementById("camera-consent-checkbox")?.checked);
+    const camReady = Boolean(window.ProctorClient?.hasLiveTrack());
+    if (!camReady || !consentChecked) {
+      return showSetupError(
+        "Please enable camera access and accept the proctoring consent before starting the exam."
+      );
     }
 
     const name = document.getElementById("name").value.trim();
@@ -687,6 +870,7 @@ document.addEventListener("DOMContentLoaded", () => {
           email,
           uniqueCode: enteredCode,
           examName: exam.name,
+          cameraGranted: true,
         }),
       });
       const startData = await startRes.json();
