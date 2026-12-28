@@ -37,7 +37,8 @@ function badgeClassForStatus(statusBadge) {
   return "badge-blue";
 }
 
-const adminViewerId = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+const adminViewerBase = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+let offerSeq = 0;
 
 const state = {
   filter: "all",
@@ -152,7 +153,11 @@ async function ensureLiveWebRtcForSession(session) {
   const existing = peerEntries.get(attemptId);
   if (existing && !existing.failed) {
     const cState = existing.pc?.connectionState;
-    if (cState === "connected" || cState === "connecting" || existing.connecting) {
+    const iceState = existing.pc?.iceConnectionState;
+    const ageMs = Date.now() - (existing.startedAt || 0);
+    const timedOutConnecting = existing.connecting && !existing.stream && ageMs > 9000;
+    const stuckDisconnected = cState === "disconnected" || iceState === "disconnected";
+    if (!timedOutConnecting && !stuckDisconnected && (cState === "connected" || cState === "connecting" || existing.connecting)) {
       return;
     }
   }
@@ -161,9 +166,12 @@ async function ensureLiveWebRtcForSession(session) {
   const token = getToken();
   if (!token) return;
 
+  const currentViewerId = `${adminViewerBase}_${++offerSeq}`;
   const peerEntry = {
     pc: null,
     stream: null,
+    viewerId: currentViewerId,
+    startedAt: Date.now(),
     signalPoll: null,
     appliedCandidateCount: 0,
     connecting: true,
@@ -210,7 +218,7 @@ async function ensureLiveWebRtcForSession(session) {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ viewerId: adminViewerId, candidate: candJson }),
+          body: JSON.stringify({ viewerId: currentViewerId, candidate: candJson }),
         }).catch(() => {});
       }
     };
@@ -271,7 +279,7 @@ async function ensureLiveWebRtcForSession(session) {
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        viewerId: adminViewerId,
+        viewerId: currentViewerId,
         offer: pc.localDescription.toJSON(),
         candidates: initialCandidates,
       }),
@@ -283,7 +291,7 @@ async function ensureLiveWebRtcForSession(session) {
       try {
         const sigRes = await fetch(
           `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal?viewerId=${encodeURIComponent(
-            adminViewerId
+            currentViewerId
           )}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
@@ -334,11 +342,15 @@ function updateCardFeedVisual(card, s, peerEntry) {
   }
 
   if (peerEntry && peerEntry.stream) {
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.style.display = "block";
     if (videoEl.srcObject !== peerEntry.stream) {
       videoEl.srcObject = peerEntry.stream;
+    }
+    if (videoEl.paused) {
       videoEl.play().catch(() => {});
     }
-    videoEl.style.display = "block";
     snapImgEl.style.display = "none";
     placeholderEl.style.display = "none";
     feedLabelEl.style.display = "block";
@@ -352,7 +364,8 @@ function updateCardFeedVisual(card, s, peerEntry) {
     snapImgEl.style.display = "block";
     placeholderEl.style.display = "none";
     feedLabelEl.style.display = "block";
-    feedLabelEl.textContent = "Connecting video...";
+    feedLabelEl.textContent =
+      s.frameAgeSeconds !== null ? `Live (${s.frameAgeSeconds}s ago)` : "Live feed";
   } else {
     snapImgEl.style.display = "none";
     feedLabelEl.style.display = "none";
@@ -571,11 +584,15 @@ function updateFocusFeedDisplay(session) {
 
   const peerEntry = peerEntries.get(session._id);
   if (peerEntry && peerEntry.stream && session.statusBadge !== "Submitted" && session.statusBadge !== "Disconnected") {
+    webrtcVideo.muted = true;
+    webrtcVideo.playsInline = true;
+    webrtcVideo.style.display = "block";
     if (webrtcVideo.srcObject !== peerEntry.stream) {
       webrtcVideo.srcObject = peerEntry.stream;
+    }
+    if (webrtcVideo.paused) {
       webrtcVideo.play().catch(() => {});
     }
-    webrtcVideo.style.display = "block";
     snapImg.style.display = "none";
     placeholder.style.display = "none";
     tsBadge.style.display = "none";

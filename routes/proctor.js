@@ -16,6 +16,8 @@ function getIceServers() {
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
     { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun3.l.google.com:19302" },
+    { urls: "stun:stun4.l.google.com:19302" },
   ];
   // Optional TURN credentials for candidates behind strict school/corporate NATs
   if (process.env.TURN_URL && String(process.env.TURN_URL).trim()) {
@@ -233,10 +235,11 @@ router.post("/frame", async (req, res) => {
   }
 });
 
-// Lightweight student heartbeat + camera status + WebRTC offer polling
+// Lightweight student heartbeat + camera status + optional fallback frame + WebRTC offer polling
 router.post("/status", async (req, res) => {
   try {
-    const { attemptId, attemptToken, cameraStatus, connectionHealth } = req.body || {};
+    const { attemptId, attemptToken, cameraStatus, connectionHealth, frameDataUrl } =
+      req.body || {};
     const session = await verifyStudentSession(attemptId, attemptToken);
     if (!session) {
       return res.status(404).json({ error: "Attempt session not found." });
@@ -267,6 +270,14 @@ router.post("/status", async (req, res) => {
     }
     if (["good", "degraded", "offline"].includes(connectionHealth)) {
       session.proctor.connectionHealth = connectionHealth;
+    }
+    if (
+      typeof frameDataUrl === "string" &&
+      frameDataUrl.startsWith("data:image/jpeg;base64,") &&
+      frameDataUrl.length <= MAX_FRAME_BYTES
+    ) {
+      session.proctor.latestFrame = frameDataUrl;
+      session.proctor.frameUpdatedAt = now;
     }
 
     session.lastSavedAt = now;

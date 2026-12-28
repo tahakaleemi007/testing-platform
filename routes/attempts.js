@@ -111,6 +111,16 @@ router.post("/start", async (req, res) => {
         existing.proctor.cameraUpdatedAt = now;
         existing.proctor.connectionHealth = "good";
       }
+      // Reset stale WebRTC signaling so admin establishes a fresh live stream
+      existing.proctor.webrtc = {
+        viewerId: "",
+        focusId: "",
+        offer: null,
+        answer: null,
+        adminCandidates: [],
+        studentCandidates: [],
+        updatedAt: now,
+      };
       await existing.save();
 
       const remainingOverallSeconds = computeRemainingOverallSeconds(exam, existing.startedAt, now);
@@ -208,6 +218,16 @@ router.post("/resume", async (req, res) => {
     }
     flushActiveQuestionTime(session, now);
     session.lastSavedAt = now;
+    if (!session.proctor) session.proctor = {};
+    session.proctor.webrtc = {
+      viewerId: "",
+      focusId: "",
+      offer: null,
+      answer: null,
+      adminCandidates: [],
+      studentCandidates: [],
+      updatedAt: now,
+    };
     await session.save();
 
     const remainingOverallSeconds = computeRemainingOverallSeconds(exam, session.startedAt, now);

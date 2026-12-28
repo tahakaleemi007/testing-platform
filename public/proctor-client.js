@@ -10,6 +10,9 @@
 
   let currentAttemptId = null;
   let currentAttemptToken = null;
+  let previewVideoRef = null;
+  let captureCanvas = null;
+  let captureCtx = null;
   let onWarningCallback = null;
   let onTerminateCallback = null;
   let onStatusUICallback = null;
@@ -123,6 +126,23 @@
     activeViewerId = null;
     appliedAdminCandidateCount = 0;
     isNegotiatingViewerId = null;
+  }
+
+  function captureFallbackFrame() {
+    try {
+      const v = previewVideoRef;
+      if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return null;
+      if (!captureCanvas) {
+        captureCanvas = document.createElement("canvas");
+        captureCanvas.width = 320;
+        captureCanvas.height = 240;
+        captureCtx = captureCanvas.getContext("2d");
+      }
+      captureCtx.drawImage(v, 0, 0, 320, 240);
+      return captureCanvas.toDataURL("image/jpeg", 0.4);
+    } catch {
+      return null;
+    }
   }
 
   async function applyNewAdminCandidates(pc, adminCandidates) {
@@ -282,6 +302,14 @@
 
   async function sendStatusHeartbeat(cameraStatus, connectionHealth) {
     if (!currentAttemptId || !currentAttemptToken || isStopped || isPaused) return;
+    const isWebRtcConnected =
+      peerConnection &&
+      (peerConnection.connectionState === "connected" ||
+        peerConnection.iceConnectionState === "connected" ||
+        peerConnection.iceConnectionState === "completed");
+    const frameDataUrl =
+      cameraStatus === "live" && !isWebRtcConnected ? captureFallbackFrame() : null;
+
     try {
       const res = await fetch("/api/proctor/status", {
         method: "POST",
@@ -291,6 +319,7 @@
           attemptToken: currentAttemptToken,
           cameraStatus,
           connectionHealth,
+          ...(frameDataUrl ? { frameDataUrl } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -407,6 +436,7 @@
     isStopped = false;
     currentAttemptId = attemptId;
     currentAttemptToken = attemptToken;
+    previewVideoRef = previewVideoEl || null;
     onWarningCallback = onWarning || null;
     onTerminateCallback = onTerminate || null;
     onStatusUICallback = onStatusUI || null;
@@ -465,6 +495,7 @@
     }
     currentAttemptId = null;
     currentAttemptToken = null;
+    previewVideoRef = null;
     cachedIceServers = null;
   }
 

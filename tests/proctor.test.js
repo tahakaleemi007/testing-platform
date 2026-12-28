@@ -357,4 +357,44 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     assert.equal(studentPollTerm.json.terminated, true);
     assert.equal(studentPollTerm.json.terminationReason, "Phone seen on webcam");
   });
+
+  it("accepts fallback frameDataUrl on /status and resets stale WebRTC signaling on /resume", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "NAT User",
+        branch: "CSE",
+        year: 2,
+        email: "nat@example.com",
+        uniqueCode: "LIVE2026",
+        examName: "Proctored Live Exam",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+    const adminToken = makeAdminToken();
+
+    await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: { viewerId: "adm-old", offer: { type: "offer", sdp: "v=0..." } },
+    });
+
+    const fallbackFrame = "data:image/jpeg;base64,/9j/fallback";
+    const statusRes = await requestJson("POST", "/api/proctor/status", {
+      body: {
+        attemptId,
+        attemptToken,
+        cameraStatus: "live",
+        connectionHealth: "good",
+        frameDataUrl: fallbackFrame,
+      },
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal(sessionsStore.get(String(attemptId)).proctor.latestFrame, fallbackFrame);
+
+    const resumeRes = await requestJson("POST", "/api/attempts/resume", {
+      body: { attemptId, attemptToken },
+    });
+    assert.equal(resumeRes.status, 200);
+    assert.equal(sessionsStore.get(String(attemptId)).proctor.webrtc.viewerId, "");
+  });
 });
