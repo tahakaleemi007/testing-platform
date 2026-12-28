@@ -37,6 +37,8 @@ function badgeClassForStatus(statusBadge) {
   return "badge-blue";
 }
 
+const adminViewerId = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
 const state = {
   filter: "all",
   search: "",
@@ -46,14 +48,12 @@ const state = {
   pendingTerminateId: null,
   pollTimer: null,
   searchTimer: null,
+  cachedIceServers: null,
 };
 
-// Focus View WebRTC state
-let focusPeer = null;
-let focusId = null;
-let focusSignalPoll = null;
-let sentCandidateCount = 0;
-let appliedStudentCandidateCount = 0;
+// Persistent per-candidate card DOM & WebRTC peer connections (prevents video flicker on refresh)
+const cardEntries = new Map(); // attemptId -> { cardEl, videoEl, snapImgEl, placeholderEl, badgeEl, metaEl, feedLabelEl, warnBtn, endBtn, session }
+const peerEntries = new Map(); // attemptId -> { pc, stream, signalPoll, appliedCandidateCount, connecting, failed }
 
 function showAlert(msg, type = "error") {
   const box = document.getElementById("monitor-alert");
@@ -88,12 +88,400 @@ function populateTestFilter(tests) {
   });
 }
 
+async function getIceServers() {
+  if (state.cachedIceServers) return state.cachedIceServers;
+  const token = getToken();
+  try {
+    const res = await fetch("/api/proctor/ice-config", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+      state.cachedIceServers = data.iceServers;
+      return state.cachedIceServers;
+    }
+  } catch {}
+  return [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+  ];
+}
+
+function closePeerForAttempt(attemptId, { notifyServer = false } = {}) {
+  const entry = peerEntries.get(attemptId);
+  if (!entry) return;
+  if (entry.signalPoll) clearInterval(entry.signalPoll);
+  if (entry.pc) {
+    try {
+      entry.pc.close();
+    } catch {}
+  }
+  peerEntries.delete(attemptId);
+
+  const card = cardEntries.get(attemptId);
+  if (card && card.videoEl) {
+    card.videoEl.srcObject = null;
+    card.videoEl.style.display = "none";
+  }
+
+  if (notifyServer) {
+    const token = getToken();
+    if (token) {
+      fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ close: true }),
+      }).catch(() => {});
+    }
+  }
+}
+
+async function ensureLiveWebRtcForSession(session) {
+  const attemptId = session._id;
+  if (typeof RTCPeerConnection === "undefined") return;
+
+  const canStream = session.sessionStatus === "in_progress" && session.cameraStatus === "live";
+  if (!canStream) {
+    closePeerForAttempt(attemptId);
+    return;
+  }
+
+  const existing = peerEntries.get(attemptId);
+  if (existing && !existing.failed) {
+    const cState = existing.pc?.connectionState;
+    if (cState === "connected" || cState === "connecting" || existing.connecting) {
+      return;
+    }
+  }
+
+  closePeerForAttempt(attemptId);
+  const token = getToken();
+  if (!token) return;
+
+  const peerEntry = {
+    pc: null,
+    stream: null,
+    signalPoll: null,
+    appliedCandidateCount: 0,
+    connecting: true,
+    failed: false,
+  };
+  peerEntries.set(attemptId, peerEntry);
+
+  try {
+    const iceServers = await getIceServers();
+    if (peerEntries.get(attemptId) !== peerEntry) return;
+
+    const pc = new RTCPeerConnection({ iceServers });
+    peerEntry.pc = pc;
+    pc.addTransceiver("video", { direction: "recvonly" });
+
+    const initialCandidates = [];
+    let offerPosted = false;
+
+    pc.ontrack = (event) => {
+      const stream = event.streams && event.streams[0];
+      if (!stream || peerEntries.get(attemptId) !== peerEntry) return;
+      peerEntry.stream = stream;
+      peerEntry.connecting = false;
+
+      const card = cardEntries.get(attemptId);
+      if (card) {
+        updateCardFeedVisual(card, card.session, peerEntry);
+      }
+      if (state.focusAttemptId === attemptId) {
+        const focusSession = state.sessions.find((s) => s._id === attemptId);
+        if (focusSession) updateFocusFeedDisplay(focusSession);
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (!event.candidate || peerEntries.get(attemptId) !== peerEntry) return;
+      const candJson = event.candidate.toJSON();
+      if (!offerPosted) {
+        initialCandidates.push(candJson);
+      } else {
+        fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ viewerId: adminViewerId, candidate: candJson }),
+        }).catch(() => {});
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (peerEntries.get(attemptId) !== peerEntry) return;
+      if (pc.connectionState === "connected") {
+        peerEntry.connecting = false;
+        if (peerEntry.signalPoll) {
+          clearInterval(peerEntry.signalPoll);
+          peerEntry.signalPoll = null;
+        }
+        const card = cardEntries.get(attemptId);
+        if (card) updateCardFeedVisual(card, card.session, peerEntry);
+        if (state.focusAttemptId === attemptId) {
+          const focusSession = state.sessions.find((s) => s._id === attemptId);
+          if (focusSession) updateFocusFeedDisplay(focusSession);
+        }
+      } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        peerEntry.failed = true;
+        peerEntry.connecting = false;
+        if (peerEntry.signalPoll) {
+          clearInterval(peerEntry.signalPoll);
+          peerEntry.signalPoll = null;
+        }
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    // Gather initial ICE candidates up to 350ms so student receives offer + candidates together
+    await new Promise((resolve) => {
+      if (pc.iceGatheringState === "complete") {
+        resolve();
+        return;
+      }
+      const t = setTimeout(resolve, 350);
+      pc.addEventListener(
+        "icegatheringstatechange",
+        () => {
+          if (pc.iceGatheringState === "complete") {
+            clearTimeout(t);
+            resolve();
+          }
+        },
+        { once: true }
+      );
+    });
+
+    if (peerEntries.get(attemptId) !== peerEntry) return;
+    offerPosted = true;
+
+    await fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        viewerId: adminViewerId,
+        offer: pc.localDescription.toJSON(),
+        candidates: initialCandidates,
+      }),
+    });
+
+    // Poll student answer + ICE candidates quickly until WebRTC connects
+    const pollAnswer = async () => {
+      if (peerEntries.get(attemptId) !== peerEntry) return;
+      try {
+        const sigRes = await fetch(
+          `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal?viewerId=${encodeURIComponent(
+            adminViewerId
+          )}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!sigRes.ok) return;
+        const sigData = await sigRes.json();
+        if (sigData.answer && !pc.currentRemoteDescription) {
+          await pc.setRemoteDescription(new RTCSessionDescription(sigData.answer)).catch(() => {});
+        }
+        if (Array.isArray(sigData.studentCandidates)) {
+          const news = sigData.studentCandidates.slice(peerEntry.appliedCandidateCount);
+          peerEntry.appliedCandidateCount = sigData.studentCandidates.length;
+          for (const c of news) {
+            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+          }
+        }
+      } catch {}
+    };
+
+    pollAnswer();
+    peerEntry.signalPoll = setInterval(pollAnswer, 700);
+  } catch {
+    peerEntry.failed = true;
+    peerEntry.connecting = false;
+  }
+}
+
+function updateCardFeedVisual(card, s, peerEntry) {
+  const { videoEl, snapImgEl, placeholderEl, feedLabelEl } = card;
+
+  if (s.statusBadge === "Submitted") {
+    videoEl.style.display = "none";
+    snapImgEl.style.display = "none";
+    feedLabelEl.style.display = "none";
+    placeholderEl.style.display = "block";
+    placeholderEl.style.color = "#94a3b8";
+    placeholderEl.textContent = "Exam submitted · Stream closed";
+    return;
+  }
+
+  if (s.statusBadge === "Disconnected") {
+    videoEl.style.display = "none";
+    snapImgEl.style.display = "none";
+    feedLabelEl.style.display = "none";
+    placeholderEl.style.display = "block";
+    placeholderEl.style.color = "#fecaca";
+    placeholderEl.textContent = "Camera Disconnected";
+    return;
+  }
+
+  if (peerEntry && peerEntry.stream) {
+    if (videoEl.srcObject !== peerEntry.stream) {
+      videoEl.srcObject = peerEntry.stream;
+      videoEl.play().catch(() => {});
+    }
+    videoEl.style.display = "block";
+    snapImgEl.style.display = "none";
+    placeholderEl.style.display = "none";
+    feedLabelEl.style.display = "block";
+    feedLabelEl.textContent = "LIVE VIDEO";
+    return;
+  }
+
+  videoEl.style.display = "none";
+  if (s.latestFrame) {
+    snapImgEl.src = s.latestFrame;
+    snapImgEl.style.display = "block";
+    placeholderEl.style.display = "none";
+    feedLabelEl.style.display = "block";
+    feedLabelEl.textContent = "Connecting video...";
+  } else {
+    snapImgEl.style.display = "none";
+    feedLabelEl.style.display = "none";
+    placeholderEl.style.display = "block";
+    placeholderEl.style.color = "#94a3b8";
+    placeholderEl.textContent = "Connecting live video...";
+  }
+}
+
+function createCardEntry(s) {
+  const cardEl = document.createElement("div");
+  const idLine = s.candidateId
+    ? `${escapeHtml(s.email)} · ID: ${escapeHtml(s.candidateId)}`
+    : escapeHtml(s.email);
+
+  cardEl.innerHTML = `
+    <div class="monitor-feed-box" title="Click to inspect in Focus View">
+      <video autoplay muted playsinline style="display: none"></video>
+      <img alt="Candidate camera feed" style="display: none" />
+      <div class="monitor-feed-placeholder">Connecting live video...</div>
+      <span class="monitor-feed-time" style="display: none">LIVE VIDEO</span>
+    </div>
+    <div style="padding: 14px 16px; display: grid; gap: 10px; flex: 1">
+      <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px">
+        <div>
+          <div style="font-weight: 700; font-size: 1rem; color: var(--text)">${escapeHtml(s.name)}</div>
+          <div style="font-size: 0.78rem; color: var(--text-subtle)">${idLine}</div>
+        </div>
+        <span class="badge status-badge">Live</span>
+      </div>
+
+      <div class="card-meta" style="font-size: 0.82rem; color: var(--text-muted)"></div>
+
+      <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto">
+        <button type="button" class="btn btn-primary btn-sm btn-inspect" style="flex: 1">Inspect</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-quick-flag">Flag</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-quick-warn">Warn</button>
+        <button type="button" class="btn btn-danger btn-sm btn-quick-end">End</button>
+      </div>
+    </div>
+  `;
+
+  const entry = {
+    cardEl,
+    videoEl: cardEl.querySelector("video"),
+    snapImgEl: cardEl.querySelector("img"),
+    placeholderEl: cardEl.querySelector(".monitor-feed-placeholder"),
+    feedLabelEl: cardEl.querySelector(".monitor-feed-time"),
+    badgeEl: cardEl.querySelector(".status-badge"),
+    metaEl: cardEl.querySelector(".card-meta"),
+    warnBtn: cardEl.querySelector(".btn-quick-warn"),
+    endBtn: cardEl.querySelector(".btn-quick-end"),
+    session: s,
+  };
+
+  cardEl.querySelector(".monitor-feed-box").addEventListener("click", () => {
+    openFocusView(entry.session._id);
+  });
+  cardEl.querySelector(".btn-inspect").addEventListener("click", () => {
+    openFocusView(entry.session._id);
+  });
+  cardEl.querySelector(".btn-quick-flag").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const note = prompt(`Flag ${entry.session.name} for malpractice? Enter optional note:`, "");
+    if (note === null) return;
+    await flagSession(entry.session._id, note);
+  });
+  entry.warnBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const msg = prompt(
+      `Send a real-time warning popup to ${entry.session.name}:`,
+      "Please keep your face visible in front of the camera and avoid switching tabs."
+    );
+    if (!msg || !msg.trim()) return;
+    await warnSession(entry.session._id, msg.trim());
+  });
+  entry.endBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openTerminateConfirm(entry.session);
+  });
+
+  return entry;
+}
+
+function updateCardContent(entry, s) {
+  entry.session = s;
+  entry.cardEl.className = `monitor-card${s.flagged ? " is-flagged" : ""}`;
+  entry.badgeEl.textContent = s.statusBadge;
+  entry.badgeEl.className = `badge status-badge ${badgeClassForStatus(s.statusBadge)}`;
+
+  const healthText =
+    s.connectionHealth === "good"
+      ? "Good"
+      : s.connectionHealth === "degraded"
+      ? "Degraded"
+      : "Offline";
+
+  entry.metaEl.innerHTML = `
+    <div><strong>Test:</strong> ${escapeHtml(s.examName)}</div>
+    <div><strong>Started:</strong> ${escapeHtml(formatTime(s.startedAt))} · <strong>Elapsed:</strong> <span class="mono">${formatDuration(s.elapsedSeconds)}</span></div>
+    <div><strong>Health:</strong> ${healthText} · <strong>Progress:</strong> Q${s.currentQuestion}/${s.totalQuestions} (${s.answeredCount} answered)</div>
+    <div><strong>Tab/Cheat Warnings:</strong> ${s.cheatCount ?? 0} · <strong>Flags:</strong> ${s.flagCount ?? 0}</div>
+  `;
+
+  const ended = s.sessionStatus === "submitted";
+  entry.warnBtn.disabled = ended;
+  entry.endBtn.disabled = ended;
+
+  const peerEntry = peerEntries.get(s._id);
+  updateCardFeedVisual(entry, s, peerEntry);
+}
+
 function renderGrid() {
   const loadingEl = document.getElementById("monitor-loading");
   const emptyEl = document.getElementById("monitor-empty");
   const gridEl = document.getElementById("monitor-grid");
 
   loadingEl.style.display = "none";
+
+  const activeIds = new Set(state.sessions.map((s) => s._id));
+
+  // Remove cards & close WebRTC peers no longer in current list
+  for (const [id, entry] of cardEntries.entries()) {
+    if (!activeIds.has(id)) {
+      entry.cardEl.remove();
+      cardEntries.delete(id);
+      closePeerForAttempt(id);
+    }
+  }
 
   if (!state.sessions.length) {
     gridEl.style.display = "none";
@@ -107,91 +495,19 @@ function renderGrid() {
 
   emptyEl.style.display = "none";
   gridEl.style.display = "grid";
-  gridEl.innerHTML = "";
 
+  // Update existing cards in-place and append new ones in order without tearing down live <video> elements
   state.sessions.forEach((s) => {
-    const card = document.createElement("div");
-    card.className = `monitor-card${s.flagged ? " is-flagged" : ""}`;
-
-    const badgeCls = badgeClassForStatus(s.statusBadge);
-    const idLine = s.candidateId
-      ? `${escapeHtml(s.email)} · ID: ${escapeHtml(s.candidateId)}`
-      : escapeHtml(s.email);
-
-    let feedInner = "";
-    if (s.statusBadge === "Submitted") {
-      feedInner = `<div class="monitor-feed-placeholder">Exam submitted · Stream closed</div>`;
-    } else if (s.statusBadge === "Disconnected") {
-      feedInner = s.latestFrame
-        ? `<img src="${s.latestFrame}" alt="Last frame" style="opacity: 0.4" /><div class="monitor-feed-placeholder" style="position:absolute; color:#fecaca; font-weight:700">Camera Disconnected</div>`
-        : `<div class="monitor-feed-placeholder" style="color:#fecaca; font-weight:700">Camera Disconnected</div>`;
-    } else if (s.latestFrame) {
-      const ageLabel =
-        s.frameAgeSeconds !== null ? `Updated ${s.frameAgeSeconds}s ago` : "Live frame";
-      feedInner = `<img src="${s.latestFrame}" alt="Webcam feed for ${escapeHtml(s.name)}" /><span class="monitor-feed-time">${escapeHtml(ageLabel)}</span>`;
-    } else {
-      feedInner = `<div class="monitor-feed-placeholder">Stream loading...</div>`;
+    let entry = cardEntries.get(s._id);
+    if (!entry) {
+      entry = createCardEntry(s);
+      cardEntries.set(s._id, entry);
+      gridEl.appendChild(entry.cardEl);
+    } else if (entry.cardEl.parentElement !== gridEl) {
+      gridEl.appendChild(entry.cardEl);
     }
-
-    const healthText =
-      s.connectionHealth === "good"
-        ? "Good"
-        : s.connectionHealth === "degraded"
-        ? "Degraded"
-        : "Offline";
-
-    card.innerHTML = `
-      <div class="monitor-feed-box" title="Click to inspect in Focus View">
-        ${feedInner}
-      </div>
-      <div style="padding: 14px 16px; display: grid; gap: 10px; flex: 1">
-        <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px">
-          <div>
-            <div style="font-weight: 700; font-size: 1rem; color: var(--text)">${escapeHtml(s.name)}</div>
-            <div style="font-size: 0.78rem; color: var(--text-subtle)">${idLine}</div>
-          </div>
-          <span class="badge ${badgeCls}">${escapeHtml(s.statusBadge)}</span>
-        </div>
-
-        <div style="font-size: 0.82rem; color: var(--text-muted)">
-          <div><strong>Test:</strong> ${escapeHtml(s.examName)}</div>
-          <div><strong>Started:</strong> ${escapeHtml(formatTime(s.startedAt))} · <strong>Elapsed:</strong> <span class="mono">${formatDuration(s.elapsedSeconds)}</span></div>
-          <div><strong>Health:</strong> ${healthText} · <strong>Progress:</strong> Q${s.currentQuestion}/${s.totalQuestions} (${s.answeredCount} answered)</div>
-          <div><strong>Tab/Cheat Warnings:</strong> ${s.cheatCount ?? 0} · <strong>Flags:</strong> ${s.flagCount ?? 0}</div>
-        </div>
-
-        <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto">
-          <button type="button" class="btn btn-primary btn-sm btn-inspect" style="flex: 1">Inspect</button>
-          <button type="button" class="btn btn-secondary btn-sm btn-quick-flag">Flag</button>
-          <button type="button" class="btn btn-secondary btn-sm btn-quick-warn" ${s.sessionStatus === "submitted" ? "disabled" : ""}>Warn</button>
-          <button type="button" class="btn btn-danger btn-sm btn-quick-end" ${s.sessionStatus === "submitted" ? "disabled" : ""}>End</button>
-        </div>
-      </div>
-    `;
-
-    card.querySelector(".monitor-feed-box").addEventListener("click", () => openFocusView(s._id));
-    card.querySelector(".btn-inspect").addEventListener("click", () => openFocusView(s._id));
-    card.querySelector(".btn-quick-flag").addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const note = prompt(`Flag ${s.name} for malpractice? Enter optional note:`, "");
-      if (note === null) return;
-      await flagSession(s._id, note);
-    });
-    card.querySelector(".btn-quick-warn").addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const msg = prompt(
-        `Send a real-time warning popup to ${s.name}:`,
-        "Please keep your face visible in front of the camera and avoid switching tabs."
-      );
-      if (!msg || !msg.trim()) return;
-      await warnSession(s._id, msg.trim());
-    });
-    card.querySelector(".btn-quick-end").addEventListener("click", (e) => {
-      e.stopPropagation();
-      openTerminateConfirm(s);
-    });
-
-    gridEl.appendChild(card);
+    updateCardContent(entry, s);
+    ensureLiveWebRtcForSession(s);
   });
 }
 
@@ -251,22 +567,41 @@ function updateFocusFeedDisplay(session) {
   const snapImg = document.getElementById("focus-snapshot-img");
   const placeholder = document.getElementById("focus-feed-placeholder");
   const tsBadge = document.getElementById("focus-feed-timestamp");
+  const modeBadge = document.getElementById("focus-stream-mode");
 
-  const hasWebRtcStream =
-    webrtcVideo.srcObject &&
-    webrtcVideo.style.display !== "none" &&
-    webrtcVideo.readyState >= 2;
+  const peerEntry = peerEntries.get(session._id);
+  if (peerEntry && peerEntry.stream && session.statusBadge !== "Submitted" && session.statusBadge !== "Disconnected") {
+    if (webrtcVideo.srcObject !== peerEntry.stream) {
+      webrtcVideo.srcObject = peerEntry.stream;
+      webrtcVideo.play().catch(() => {});
+    }
+    webrtcVideo.style.display = "block";
+    snapImg.style.display = "none";
+    placeholder.style.display = "none";
+    tsBadge.style.display = "none";
+    if (modeBadge) {
+      modeBadge.textContent = "Live WebRTC Video";
+      modeBadge.className = "badge badge-green";
+    }
+  } else {
+    webrtcVideo.srcObject = null;
+    webrtcVideo.style.display = "none";
+    if (modeBadge) {
+      modeBadge.textContent =
+        session.statusBadge === "Submitted"
+          ? "Session Ended"
+          : session.statusBadge === "Disconnected"
+          ? "Camera Offline"
+          : "Connecting Live Video...";
+      modeBadge.className = `badge ${session.statusBadge === "Disconnected" ? "badge-red" : "badge-blue"}`;
+    }
 
-  if (!hasWebRtcStream) {
     if (session.latestFrame && session.statusBadge !== "Submitted") {
       snapImg.src = session.latestFrame;
       snapImg.style.display = "block";
       placeholder.style.display = "none";
       tsBadge.style.display = "block";
-      tsBadge.textContent =
-        session.frameAgeSeconds !== null
-          ? `Snapshot (${session.frameAgeSeconds}s ago)`
-          : "Snapshot";
+      tsBadge.textContent = "Connecting live video...";
     } else {
       snapImg.style.display = "none";
       tsBadge.style.display = "none";
@@ -276,7 +611,7 @@ function updateFocusFeedDisplay(session) {
           ? "Session ended — camera stream closed."
           : session.statusBadge === "Disconnected"
           ? "Candidate camera disconnected."
-          : "Waiting for camera frame...";
+          : "Connecting live video stream...";
     }
   }
 
@@ -290,148 +625,6 @@ function updateFocusFeedDisplay(session) {
   const isEnded = session.sessionStatus === "submitted";
   document.getElementById("focus-warn-btn").disabled = isEnded;
   document.getElementById("focus-terminate-btn").disabled = isEnded;
-}
-
-async function startFocusWebRtc(attemptId) {
-  stopFocusWebRtc();
-  if (typeof RTCPeerConnection === "undefined") return;
-
-  const token = getToken();
-  if (!token) return;
-
-  focusId = `focus_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  sentCandidateCount = 0;
-  appliedStudentCandidateCount = 0;
-
-  try {
-    const iceRes = await fetch("/api/proctor/ice-config", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const iceData = await iceRes.json().catch(() => ({}));
-    const iceServers = Array.isArray(iceData.iceServers)
-      ? iceData.iceServers
-      : [{ urls: "stun:stun.l.google.com:19302" }];
-
-    const pc = new RTCPeerConnection({ iceServers });
-    focusPeer = pc;
-    pc.addTransceiver("video", { direction: "recvonly" });
-
-    pc.ontrack = (event) => {
-      const stream = event.streams && event.streams[0];
-      if (!stream || state.focusAttemptId !== attemptId) return;
-      const videoEl = document.getElementById("focus-webrtc-video");
-      const snapImg = document.getElementById("focus-snapshot-img");
-      const placeholder = document.getElementById("focus-feed-placeholder");
-      const modeBadge = document.getElementById("focus-stream-mode");
-
-      videoEl.srcObject = stream;
-      videoEl.style.display = "block";
-      snapImg.style.display = "none";
-      placeholder.style.display = "none";
-      if (modeBadge) {
-        modeBadge.textContent = "WebRTC Live";
-        modeBadge.className = "badge badge-green";
-      }
-      videoEl.play().catch(() => {});
-    };
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate && focusPeer === pc && state.focusAttemptId === attemptId) {
-        sentCandidateCount++;
-        fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            focusId,
-            candidate: event.candidate.toJSON(),
-          }),
-        }).catch(() => {});
-      }
-    };
-
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-
-    await fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        focusId,
-        offer: pc.localDescription.toJSON(),
-      }),
-    });
-
-    focusSignalPoll = setInterval(async () => {
-      if (!focusPeer || state.focusAttemptId !== attemptId) return;
-      try {
-        const sigRes = await fetch(
-          `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal?focusId=${encodeURIComponent(
-            focusId
-          )}`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (!sigRes.ok) return;
-        const sigData = await sigRes.json();
-        if (sigData.answer && !pc.currentRemoteDescription) {
-          await pc.setRemoteDescription(new RTCSessionDescription(sigData.answer)).catch(() => {});
-        }
-        if (Array.isArray(sigData.studentCandidates)) {
-          const news = sigData.studentCandidates.slice(appliedStudentCandidateCount);
-          appliedStudentCandidateCount = sigData.studentCandidates.length;
-          for (const c of news) {
-            await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
-          }
-        }
-      } catch {}
-    }, 1500);
-  } catch {
-    stopFocusWebRtc();
-  }
-}
-
-function stopFocusWebRtc() {
-  if (focusSignalPoll) {
-    clearInterval(focusSignalPoll);
-    focusSignalPoll = null;
-  }
-  const prevAttemptId = state.focusAttemptId;
-  if (focusPeer) {
-    try {
-      focusPeer.close();
-    } catch {}
-    focusPeer = null;
-  }
-  if (prevAttemptId && focusId) {
-    const token = getToken();
-    if (token) {
-      fetch(`/api/proctor/sessions/${encodeURIComponent(prevAttemptId)}/signal`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ close: true }),
-      }).catch(() => {});
-    }
-  }
-  focusId = null;
-
-  const videoEl = document.getElementById("focus-webrtc-video");
-  if (videoEl) {
-    videoEl.srcObject = null;
-    videoEl.style.display = "none";
-  }
-  const modeBadge = document.getElementById("focus-stream-mode");
-  if (modeBadge) {
-    modeBadge.textContent = "Snapshot Stream";
-    modeBadge.className = "badge badge-blue";
-  }
 }
 
 function renderFocusFlags(flags) {
@@ -487,16 +680,18 @@ async function openFocusView(attemptId) {
     if (res.ok && data.session) {
       updateFocusFeedDisplay(data.session);
       renderFocusFlags(data.session.flags);
-      if (data.session.sessionStatus === "in_progress" && data.session.cameraStatus === "live") {
-        startFocusWebRtc(attemptId);
-      }
+      ensureLiveWebRtcForSession(data.session);
     }
   } catch {}
 }
 
 function closeFocusView() {
-  stopFocusWebRtc();
   state.focusAttemptId = null;
+  const videoEl = document.getElementById("focus-webrtc-video");
+  if (videoEl) {
+    videoEl.srcObject = null;
+    videoEl.style.display = "none";
+  }
   document.getElementById("focus-modal").classList.remove("open");
 }
 
@@ -580,6 +775,7 @@ async function confirmTerminateSession() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Failed to terminate session.");
 
+    closePeerForAttempt(attemptId);
     closeTerminateConfirm();
     if (state.focusAttemptId === attemptId) {
       closeFocusView();
@@ -684,6 +880,12 @@ function bindEvents() {
       closeFocusView();
     }
   });
+
+  window.addEventListener("pagehide", () => {
+    for (const id of Array.from(peerEntries.keys())) {
+      closePeerForAttempt(id, { notifyServer: true });
+    }
+  });
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -710,6 +912,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
+  getIceServers();
   bindEvents();
   fetchSessions();
   startPolling();

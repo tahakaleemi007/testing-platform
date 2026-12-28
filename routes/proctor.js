@@ -15,6 +15,7 @@ function getIceServers() {
   const servers = [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
   ];
   // Optional TURN credentials for candidates behind strict school/corporate NATs
   if (process.env.TURN_URL && String(process.env.TURN_URL).trim()) {
@@ -158,6 +159,19 @@ router.get("/ice-config", async (req, res) => {
 
 // ---------- Student Proctor Endpoints (scoped strictly to own attemptToken) ----------
 
+function buildWebRtcRequest(proctor) {
+  const webrtc = proctor?.webrtc || {};
+  const id = webrtc.viewerId || webrtc.focusId;
+  if (!id || !webrtc.offer) return null;
+  return {
+    viewerId: id,
+    focusId: id,
+    offer: webrtc.offer,
+    adminCandidates: Array.isArray(webrtc.adminCandidates) ? webrtc.adminCandidates : [],
+    hasAnswer: Boolean(webrtc.answer),
+  };
+}
+
 // Upload compressed periodic JPEG snapshot (overwrites latest frame in-place)
 router.post("/frame", async (req, res) => {
   try {
@@ -201,15 +215,8 @@ router.post("/frame", async (req, res) => {
     session.lastSavedAt = now;
     await session.save();
 
-    const webrtc = session.proctor.webrtc || {};
-    const webrtcRequest =
-      webrtc.focusId && webrtc.offer && !webrtc.answer
-        ? {
-            focusId: webrtc.focusId,
-            offer: webrtc.offer,
-            adminCandidates: Array.isArray(webrtc.adminCandidates) ? webrtc.adminCandidates : [],
-          }
-        : null;
+    const rawReq = buildWebRtcRequest(session.proctor);
+    const webrtcRequest = rawReq && !rawReq.hasAnswer ? rawReq : null;
 
     return res.json({
       ok: true,
@@ -226,7 +233,7 @@ router.post("/frame", async (req, res) => {
   }
 });
 
-// Update camera connection status immediately on track disconnect/reconnect
+// Lightweight student heartbeat + camera status + WebRTC offer polling
 router.post("/status", async (req, res) => {
   try {
     const { attemptId, attemptToken, cameraStatus, connectionHealth } = req.body || {};
@@ -269,6 +276,7 @@ router.post("/status", async (req, res) => {
       ok: true,
       terminated: false,
       pendingWarnings: getPendingWarnings(session.proctor),
+      webrtcRequest: buildWebRtcRequest(session.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -304,25 +312,34 @@ router.post("/warning-ack", async (req, res) => {
   }
 });
 
-// Student WebRTC signaling response (answer + ICE candidates for Focus View)
+// Student WebRTC signaling response (answer + ICE candidates for admin live video)
 router.post("/student-signal", async (req, res) => {
   try {
-    const { attemptId, attemptToken, focusId, answer, candidate } = req.body || {};
+    const { attemptId, attemptToken, viewerId, focusId, answer, candidate, candidates } =
+      req.body || {};
+    const targetViewerId = viewerId || focusId;
     const session = await verifyStudentSession(attemptId, attemptToken);
     if (!session || session.status !== "in_progress") {
       return res.status(404).json({ error: "Active attempt session not found." });
     }
-    if (!session.proctor || !session.proctor.webrtc || session.proctor.webrtc.focusId !== focusId) {
-      return res.status(409).json({ error: "Focus session is no longer active." });
+    const currentViewerId =
+      session.proctor?.webrtc?.viewerId || session.proctor?.webrtc?.focusId;
+    if (!targetViewerId || currentViewerId !== targetViewerId) {
+      return res.status(409).json({ error: "Viewer session is no longer active." });
     }
 
     if (answer) {
       session.proctor.webrtc.answer = answer;
     }
+    if (!Array.isArray(session.proctor.webrtc.studentCandidates)) {
+      session.proctor.webrtc.studentCandidates = [];
+    }
+    if (Array.isArray(candidates)) {
+      candidates.forEach((c) => {
+        if (c) session.proctor.webrtc.studentCandidates.push(c);
+      });
+    }
     if (candidate) {
-      if (!Array.isArray(session.proctor.webrtc.studentCandidates)) {
-        session.proctor.webrtc.studentCandidates = [];
-      }
       session.proctor.webrtc.studentCandidates.push(candidate);
     }
     session.proctor.webrtc.updatedAt = new Date();
@@ -547,10 +564,11 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
   }
 });
 
-// Admin WebRTC signaling for Focus View
+// Admin WebRTC signaling for Live Monitoring Grid & Focus View
 router.post("/sessions/:attemptId/signal", async (req, res) => {
   try {
-    const { focusId, offer, candidate, close } = req.body || {};
+    const { viewerId, focusId, offer, candidate, candidates, close } = req.body || {};
+    const targetViewerId = viewerId || focusId;
     const session = await AttemptSession.findById(req.params.attemptId);
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
@@ -559,6 +577,7 @@ router.post("/sessions/:attemptId/signal", async (req, res) => {
 
     if (close) {
       session.proctor.webrtc = {
+        viewerId: "",
         focusId: "",
         offer: null,
         answer: null,
@@ -570,27 +589,37 @@ router.post("/sessions/:attemptId/signal", async (req, res) => {
       return res.json({ ok: true });
     }
 
-    if (!focusId || typeof focusId !== "string") {
-      return res.status(400).json({ error: "focusId is required." });
+    if (!targetViewerId || typeof targetViewerId !== "string") {
+      return res.status(400).json({ error: "viewerId is required." });
     }
 
-    if (!session.proctor.webrtc || session.proctor.webrtc.focusId !== focusId) {
+    const incomingCandidates = [];
+    if (Array.isArray(candidates)) {
+      candidates.forEach((c) => {
+        if (c) incomingCandidates.push(c);
+      });
+    }
+    if (candidate) incomingCandidates.push(candidate);
+
+    const existingViewerId =
+      session.proctor.webrtc?.viewerId || session.proctor.webrtc?.focusId;
+
+    if (!session.proctor.webrtc || existingViewerId !== targetViewerId) {
       session.proctor.webrtc = {
-        focusId,
+        viewerId: targetViewerId,
+        focusId: targetViewerId,
         offer: offer || null,
         answer: null,
-        adminCandidates: candidate ? [candidate] : [],
+        adminCandidates: incomingCandidates,
         studentCandidates: [],
         updatedAt: new Date(),
       };
     } else {
       if (offer) session.proctor.webrtc.offer = offer;
-      if (candidate) {
-        if (!Array.isArray(session.proctor.webrtc.adminCandidates)) {
-          session.proctor.webrtc.adminCandidates = [];
-        }
-        session.proctor.webrtc.adminCandidates.push(candidate);
+      if (!Array.isArray(session.proctor.webrtc.adminCandidates)) {
+        session.proctor.webrtc.adminCandidates = [];
       }
+      incomingCandidates.forEach((c) => session.proctor.webrtc.adminCandidates.push(c));
       session.proctor.webrtc.updatedAt = new Date();
     }
 
@@ -608,12 +637,15 @@ router.get("/sessions/:attemptId/signal", async (req, res) => {
       return res.status(404).json({ error: "Session not found." });
     }
     const webrtc = session.proctor?.webrtc || {};
-    if (req.query.focusId && webrtc.focusId !== req.query.focusId) {
+    const currentViewerId = webrtc.viewerId || webrtc.focusId || "";
+    const reqViewerId = req.query.viewerId || req.query.focusId;
+    if (reqViewerId && currentViewerId !== reqViewerId) {
       return res.json({ active: false, answer: null, studentCandidates: [] });
     }
     return res.json({
-      active: Boolean(webrtc.focusId),
-      focusId: webrtc.focusId || "",
+      active: Boolean(currentViewerId),
+      viewerId: currentViewerId,
+      focusId: currentViewerId,
       answer: webrtc.answer || null,
       studentCandidates: Array.isArray(webrtc.studentCandidates) ? webrtc.studentCandidates : [],
     });

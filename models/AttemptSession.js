@@ -118,6 +118,7 @@ const attemptSessionSchema = new mongoose.Schema(
       terminated: { type: Boolean, default: false },
       terminationReason: { type: String, default: "" },
       webrtc: {
+        viewerId: { type: String, default: "" },
         focusId: { type: String, default: "" },
         offer: { type: mongoose.Schema.Types.Mixed, default: null },
         answer: { type: mongoose.Schema.Types.Mixed, default: null },

@@ -294,7 +294,7 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     });
     assert.equal(pollAfterAck.json.pendingWarnings.length, 0);
 
-    // WebRTC Focus View signaling roundtrip
+    // WebRTC multi-card grid signaling roundtrip (via lightweight /status heartbeat + batch ICE)
     const iceRes = await requestJson(
       "GET",
       `/api/proctor/ice-config?attemptId=${attemptId}&attemptToken=${attemptToken}`
@@ -304,26 +304,38 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
 
     const offerRes = await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
       headers: { Authorization: `Bearer ${adminToken}` },
-      body: { focusId: "f-1", offer: { type: "offer", sdp: "v=0..." } },
+      body: {
+        viewerId: "viewer-1",
+        offer: { type: "offer", sdp: "v=0..." },
+        candidates: [{ candidate: "cand-admin-1", sdpMid: "0", sdpMLineIndex: 0 }],
+      },
     });
     assert.equal(offerRes.status, 200);
 
-    const studentPollOffer = await requestJson("POST", "/api/proctor/frame", {
+    const studentPollOffer = await requestJson("POST", "/api/proctor/status", {
       body: { attemptId, attemptToken, cameraStatus: "live" },
     });
-    assert.equal(studentPollOffer.json.webrtcRequest.focusId, "f-1");
+    assert.equal(studentPollOffer.json.webrtcRequest.viewerId, "viewer-1");
+    assert.equal(studentPollOffer.json.webrtcRequest.adminCandidates.length, 1);
 
     const studentAns = await requestJson("POST", "/api/proctor/student-signal", {
-      body: { attemptId, attemptToken, focusId: "f-1", answer: { type: "answer", sdp: "v=0..." } },
+      body: {
+        attemptId,
+        attemptToken,
+        viewerId: "viewer-1",
+        answer: { type: "answer", sdp: "v=0..." },
+        candidates: [{ candidate: "cand-student-1", sdpMid: "0", sdpMLineIndex: 0 }],
+      },
     });
     assert.equal(studentAns.status, 200);
 
     const adminReadAns = await requestJson(
       "GET",
-      `/api/proctor/sessions/${attemptId}/signal?focusId=f-1`,
+      `/api/proctor/sessions/${attemptId}/signal?viewerId=viewer-1`,
       { headers: { Authorization: `Bearer ${adminToken}` } }
     );
     assert.equal(adminReadAns.json.answer.type, "answer");
+    assert.equal(adminReadAns.json.studentCandidates.length, 1);
 
     // Admin terminates session -> grades into StudentResponse, clears latestFrame, notifies student
     const termRes = await requestJson("POST", `/api/proctor/sessions/${attemptId}/terminate`, {

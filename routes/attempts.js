@@ -385,6 +385,7 @@ async function completeAttemptSession(
   session.proctor.connectionHealth = "offline";
   session.proctor.latestFrame = null; // Never retain webcam frames after exam ends
   session.proctor.webrtc = {
+    viewerId: "",
     focusId: "",
     offer: null,
     answer: null,

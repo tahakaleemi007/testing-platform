@@ -1,14 +1,11 @@
 (function (global) {
   let activeStream = null;
-  let frameTimer = null;
+  let heartbeatTimer = null;
   let trackCheckTimer = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let isDisconnected = false;
   let isStopped = true;
-
-  let captureCanvas = null;
-  let captureCtx = null;
 
   let currentAttemptId = null;
   let currentAttemptToken = null;
@@ -16,14 +13,16 @@
   let onTerminateCallback = null;
   let onStatusUICallback = null;
 
-  // Focus-view WebRTC responder state
+  // Live WebRTC peer state
+  let cachedIceServers = null;
   let peerConnection = null;
-  let activeFocusId = null;
+  let activeViewerId = null;
+  let appliedAdminCandidateCount = 0;
+  let isNegotiatingViewerId = null;
   const shownWarningIds = new Set();
 
-  const FRAME_WIDTH = 320;
-  const FRAME_HEIGHT = 240;
-  const FRAME_INTERVAL_MS = 3000;
+  const HEARTBEAT_FAST_MS = 1000;
+  const HEARTBEAT_STEADY_MS = 2500;
 
   function describeCameraError(err) {
     if (!global.isSecureContext) {
@@ -75,9 +74,9 @@
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: 480 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 12, max: 15 },
+          width: { ideal: 320, max: 480 },
+          height: { ideal: 240, max: 360 },
+          frameRate: { ideal: 15, max: 15 },
           facingMode: "user",
         },
         audio: false,
@@ -93,40 +92,162 @@
     }
   }
 
-  function captureCompressedFrame(videoEl) {
+  async function ensureIceServers() {
+    if (cachedIceServers) return cachedIceServers;
     try {
-      if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
-        return null;
+      const iceRes = await fetch(
+        `/api/proctor/ice-config?attemptId=${encodeURIComponent(
+          currentAttemptId
+        )}&attemptToken=${encodeURIComponent(currentAttemptToken)}`
+      );
+      const iceData = await iceRes.json().catch(() => ({}));
+      if (Array.isArray(iceData.iceServers) && iceData.iceServers.length > 0) {
+        cachedIceServers = iceData.iceServers;
+        return cachedIceServers;
       }
-      if (!captureCanvas) {
-        captureCanvas = document.createElement("canvas");
-        captureCanvas.width = FRAME_WIDTH;
-        captureCanvas.height = FRAME_HEIGHT;
-        captureCtx = captureCanvas.getContext("2d");
-      }
-      captureCtx.drawImage(videoEl, 0, 0, FRAME_WIDTH, FRAME_HEIGHT);
-      return captureCanvas.toDataURL("image/jpeg", 0.45);
-    } catch {
-      return null;
+    } catch {}
+    return [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ];
+  }
+
+  function closePeerConnection() {
+    if (peerConnection) {
+      try {
+        peerConnection.close();
+      } catch {}
+      peerConnection = null;
+    }
+    activeViewerId = null;
+    appliedAdminCandidateCount = 0;
+    isNegotiatingViewerId = null;
+  }
+
+  async function applyNewAdminCandidates(pc, adminCandidates) {
+    if (!pc || !pc.remoteDescription || !Array.isArray(adminCandidates)) return;
+    if (adminCandidates.length <= appliedAdminCandidateCount) return;
+    const nextBatch = adminCandidates.slice(appliedAdminCandidateCount);
+    appliedAdminCandidateCount = adminCandidates.length;
+    for (const cand of nextBatch) {
+      await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
     }
   }
 
-  async function notifyCameraStatus(cameraStatus, connectionHealth) {
-    if (!currentAttemptId || !currentAttemptToken || isStopped) return;
+  async function handleWebRtcRequest(req) {
+    if (!hasLiveTrack() || !req || !req.offer) return;
+    const targetViewerId = req.viewerId || req.focusId;
+    if (!targetViewerId) return;
+
+    // If already connected or negotiating for this viewerId, only apply new ICE candidates
+    if (
+      (activeViewerId === targetViewerId || isNegotiatingViewerId === targetViewerId) &&
+      peerConnection
+    ) {
+      await applyNewAdminCandidates(peerConnection, req.adminCandidates);
+      return;
+    }
+
+    closePeerConnection();
+    activeViewerId = targetViewerId;
+    isNegotiatingViewerId = targetViewerId;
+
     try {
-      const res = await fetch("/api/proctor/status", {
+      const iceServers = await ensureIceServers();
+      if (isStopped || activeViewerId !== targetViewerId || !hasLiveTrack()) return;
+
+      const pc = new RTCPeerConnection({ iceServers });
+      peerConnection = pc;
+
+      const gatheredBatch = [];
+      let initialBatchSent = false;
+
+      activeStream.getVideoTracks().forEach((track) => {
+        const sender = pc.addTrack(track, activeStream);
+        // Cap bitrate at ~180 kbps / 15 fps so 20 concurrent feeds stay smooth on admin dashboard
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.encodings[0].maxBitrate = 180000;
+          params.encodings[0].maxFramerate = 15;
+          sender.setParameters(params).catch(() => {});
+        } catch {}
+      });
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate || isStopped || activeViewerId !== targetViewerId) return;
+        const jsonCand = event.candidate.toJSON();
+        if (!initialBatchSent) {
+          gatheredBatch.push(jsonCand);
+        } else {
+          fetch("/api/proctor/student-signal", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              attemptId: currentAttemptId,
+              attemptToken: currentAttemptToken,
+              viewerId: targetViewerId,
+              candidate: jsonCand,
+            }),
+          }).catch(() => {});
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (peerConnection !== pc) return;
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          closePeerConnection();
+        }
+      };
+
+      await pc.setRemoteDescription(new RTCSessionDescription(req.offer));
+      await applyNewAdminCandidates(pc, req.adminCandidates);
+
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      // Briefly gather initial ICE candidates (up to 350ms) to send in a single fast round-trip
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === "complete") {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(resolve, 350);
+        pc.addEventListener(
+          "icegatheringstatechange",
+          () => {
+            if (pc.iceGatheringState === "complete") {
+              clearTimeout(timer);
+              resolve();
+            }
+          },
+          { once: true }
+        );
+      });
+
+      if (isStopped || activeViewerId !== targetViewerId) return;
+
+      initialBatchSent = true;
+      await fetch("/api/proctor/student-signal", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           attemptId: currentAttemptId,
           attemptToken: currentAttemptToken,
-          cameraStatus,
-          connectionHealth,
+          viewerId: targetViewerId,
+          answer: pc.localDescription.toJSON(),
+          candidates: gatheredBatch,
         }),
       });
-      const data = await res.json().catch(() => ({}));
-      handleServerSignals(data);
-    } catch {}
+    } catch {
+      if (activeViewerId === targetViewerId) closePeerConnection();
+    } finally {
+      if (isNegotiatingViewerId === targetViewerId) {
+        isNegotiatingViewerId = null;
+      }
+    }
   }
 
   function handleServerSignals(data) {
@@ -153,89 +274,30 @@
         }).catch(() => {});
       }
     }
-    if (data.webrtcRequest && data.webrtcRequest.focusId) {
-      handleWebRtcOffer(data.webrtcRequest);
+    if (data.webrtcRequest) {
+      handleWebRtcRequest(data.webrtcRequest);
     }
   }
 
-  function closePeerConnection() {
-    if (peerConnection) {
-      try {
-        peerConnection.close();
-      } catch {}
-      peerConnection = null;
-    }
-    activeFocusId = null;
-  }
-
-  async function handleWebRtcOffer(req) {
-    if (!hasLiveTrack() || !req.focusId || !req.offer) return;
-    if (activeFocusId === req.focusId && peerConnection) return;
-
-    closePeerConnection();
-    activeFocusId = req.focusId;
-
+  async function sendStatusHeartbeat(cameraStatus, connectionHealth) {
+    if (!currentAttemptId || !currentAttemptToken || isStopped) return;
     try {
-      const iceRes = await fetch(
-        `/api/proctor/ice-config?attemptId=${encodeURIComponent(
-          currentAttemptId
-        )}&attemptToken=${encodeURIComponent(currentAttemptToken)}`
-      );
-      const iceData = await iceRes.json().catch(() => ({}));
-      const iceServers = Array.isArray(iceData.iceServers)
-        ? iceData.iceServers
-        : [{ urls: "stun:stun.l.google.com:19302" }];
-
-      const pc = new RTCPeerConnection({ iceServers });
-      peerConnection = pc;
-
-      activeStream.getVideoTracks().forEach((track) => {
-        pc.addTrack(track, activeStream);
-      });
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate && !isStopped && activeFocusId === req.focusId) {
-          fetch("/api/proctor/student-signal", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              attemptId: currentAttemptId,
-              attemptToken: currentAttemptToken,
-              focusId: req.focusId,
-              candidate: event.candidate.toJSON(),
-            }),
-          }).catch(() => {});
-        }
-      };
-
-      pc.onconnectionstatechange = () => {
-        if (["failed", "closed", "disconnected"].includes(pc.connectionState)) {
-          if (peerConnection === pc) closePeerConnection();
-        }
-      };
-
-      await pc.setRemoteDescription(new RTCSessionDescription(req.offer));
-      if (Array.isArray(req.adminCandidates)) {
-        for (const cand of req.adminCandidates) {
-          await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
-        }
-      }
-
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-
-      await fetch("/api/proctor/student-signal", {
+      const res = await fetch("/api/proctor/status", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           attemptId: currentAttemptId,
           attemptToken: currentAttemptToken,
-          focusId: req.focusId,
-          answer: pc.localDescription.toJSON(),
+          cameraStatus,
+          connectionHealth,
         }),
       });
+      const data = await res.json().catch(() => ({}));
+      handleServerSignals(data);
     } catch {
-      closePeerConnection();
+      if (onStatusUICallback && hasLiveTrack()) {
+        onStatusUICallback("degraded", "Network Slow");
+      }
     }
   }
 
@@ -246,7 +308,6 @@
 
     track.onended = () => handleDisconnect(previewVideoEl);
     track.onmute = () => {
-      // Confirm brief hardware init settles before flagging mute
       setTimeout(() => {
         if (!isStopped && track.muted) {
           handleDisconnect(previewVideoEl);
@@ -262,7 +323,7 @@
     if (onStatusUICallback) {
       onStatusUICallback("disconnected", "Camera Disconnected — attempting reconnection...");
     }
-    notifyCameraStatus("disconnected", "offline");
+    sendStatusHeartbeat("disconnected", "offline");
     scheduleReconnect(previewVideoEl);
   }
 
@@ -290,7 +351,7 @@
         if (onStatusUICallback) {
           onStatusUICallback("live", "Camera Live");
         }
-        notifyCameraStatus("live", "good");
+        sendStatusHeartbeat("live", "good");
       } catch {
         if (!isStopped && isDisconnected) {
           scheduleReconnect(previewVideoEl);
@@ -317,7 +378,20 @@
     bindTrackListeners(previewVideoEl);
     isDisconnected = false;
     if (onStatusUICallback) onStatusUICallback("live", "Camera Live");
-    notifyCameraStatus("live", "good");
+    sendStatusHeartbeat("live", "good");
+  }
+
+  function scheduleNextHeartbeat() {
+    if (isStopped) return;
+    const isConnected = peerConnection && peerConnection.connectionState === "connected";
+    const delay = isConnected ? HEARTBEAT_STEADY_MS : HEARTBEAT_FAST_MS;
+
+    heartbeatTimer = setTimeout(async () => {
+      if (isStopped) return;
+      const live = hasLiveTrack();
+      await sendStatusHeartbeat(live ? "live" : "disconnected", live ? "good" : "offline");
+      scheduleNextHeartbeat();
+    }, delay);
   }
 
   function startSession({
@@ -336,6 +410,8 @@
     onTerminateCallback = onTerminate || null;
     onStatusUICallback = onStatusUI || null;
 
+    ensureIceServers();
+
     if (hasLiveTrack()) {
       isDisconnected = false;
       if (previewVideoEl) {
@@ -344,55 +420,25 @@
       }
       bindTrackListeners(previewVideoEl);
       if (onStatusUICallback) onStatusUICallback("live", "Camera Live");
-      notifyCameraStatus("live", "good");
+      sendStatusHeartbeat("live", "good");
     } else {
       handleDisconnect(previewVideoEl);
     }
 
-    // Periodic snapshot upload (every 3s) + check for admin warnings/termination/WebRTC
-    const uploadTick = async () => {
-      if (isStopped || !currentAttemptId || !currentAttemptToken) return;
-      const live = hasLiveTrack();
-      const frameDataUrl = live ? captureCompressedFrame(previewVideoEl) : null;
-      const status = live ? "live" : "disconnected";
-      const health = live ? "good" : "offline";
-
-      try {
-        const res = await fetch("/api/proctor/frame", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            attemptId: currentAttemptId,
-            attemptToken: currentAttemptToken,
-            frameDataUrl,
-            cameraStatus: status,
-            connectionHealth: health,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        handleServerSignals(data);
-      } catch {
-        if (onStatusUICallback && live) {
-          onStatusUICallback("degraded", "Network Slow");
-        }
-      }
-    };
-
-    uploadTick();
-    frameTimer = setInterval(uploadTick, FRAME_INTERVAL_MS);
+    scheduleNextHeartbeat();
 
     trackCheckTimer = setInterval(() => {
       if (isStopped) return;
       if (!hasLiveTrack() && !isDisconnected) {
         handleDisconnect(previewVideoEl);
       }
-    }, 2000);
+    }, 1500);
   }
 
   function stopMonitoringTimers() {
-    if (frameTimer) {
-      clearInterval(frameTimer);
-      frameTimer = null;
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
     }
     if (trackCheckTimer) {
       clearInterval(trackCheckTimer);
@@ -418,6 +464,7 @@
     }
     currentAttemptId = null;
     currentAttemptToken = null;
+    cachedIceServers = null;
   }
 
   global.ProctorClient = {
