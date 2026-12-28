@@ -46,8 +46,13 @@ const state = {
   test: "",
   sessions: [],
   focusAttemptId: null,
+  pendingFlagId: null,
+  pendingWarnId: null,
   pendingTerminateId: null,
   pollTimer: null,
+  pollActive: false,
+  isFetching: false,
+  lastAlertType: "",
   searchTimer: null,
   cachedIceServers: null,
 };
@@ -62,8 +67,10 @@ function showAlert(msg, type = "error") {
   if (!msg) {
     box.className = "alert";
     box.textContent = "";
+    state.lastAlertType = "";
     return;
   }
+  state.lastAlertType = type;
   box.textContent = msg;
   box.className = `alert show ${type === "success" ? "alert-success" : "alert-error"}`;
 }
@@ -285,9 +292,22 @@ async function ensureLiveWebRtcForSession(session) {
       }),
     });
 
-    // Poll student answer + ICE candidates quickly until WebRTC connects
+    // Poll student answer + ICE candidates quickly until WebRTC connects or times out
     const pollAnswer = async () => {
       if (peerEntries.get(attemptId) !== peerEntry) return;
+      const cState = pc.connectionState;
+      const timedOut = Date.now() - peerEntry.startedAt > 25000 && !peerEntry.stream;
+      if (cState === "closed" || cState === "failed" || timedOut) {
+        if (peerEntry.signalPoll) {
+          clearInterval(peerEntry.signalPoll);
+          peerEntry.signalPoll = null;
+        }
+        if (timedOut) {
+          peerEntry.failed = true;
+          peerEntry.connecting = false;
+        }
+        return;
+      }
       try {
         const sigRes = await fetch(
           `/api/proctor/sessions/${encodeURIComponent(attemptId)}/signal?viewerId=${encodeURIComponent(
@@ -295,8 +315,18 @@ async function ensureLiveWebRtcForSession(session) {
           )}`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
-        if (!sigRes.ok) return;
-        const sigData = await sigRes.json();
+        if (sigRes.status === 401) {
+          redirectToLogin();
+          return;
+        }
+        if (!sigRes.ok) {
+          if (sigRes.status === 404 && peerEntry.signalPoll) {
+            clearInterval(peerEntry.signalPoll);
+            peerEntry.signalPoll = null;
+          }
+          return;
+        }
+        const sigData = await sigRes.json().catch(() => ({}));
         if (sigData.answer && !pc.currentRemoteDescription) {
           await pc.setRemoteDescription(new RTCSessionDescription(sigData.answer)).catch(() => {});
         }
@@ -427,20 +457,13 @@ function createCardEntry(s) {
   cardEl.querySelector(".btn-inspect").addEventListener("click", () => {
     openFocusView(entry.session._id);
   });
-  cardEl.querySelector(".btn-quick-flag").addEventListener("click", async (e) => {
+  cardEl.querySelector(".btn-quick-flag").addEventListener("click", (e) => {
     e.stopPropagation();
-    const note = prompt(`Flag ${entry.session.name} for malpractice? Enter optional note:`, "");
-    if (note === null) return;
-    await flagSession(entry.session._id, note);
+    openQuickFlagModal(entry.session);
   });
-  entry.warnBtn.addEventListener("click", async (e) => {
+  entry.warnBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    const msg = prompt(
-      `Send a real-time warning popup to ${entry.session.name}:`,
-      "Please keep your face visible in front of the camera and avoid switching tabs."
-    );
-    if (!msg || !msg.trim()) return;
-    await warnSession(entry.session._id, msg.trim());
+    openQuickWarnModal(entry.session);
   });
   entry.endBtn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -525,12 +548,14 @@ function renderGrid() {
 }
 
 async function fetchSessions() {
+  if (state.isFetching) return;
   const token = getToken();
   if (!token) {
     redirectToLogin();
     return;
   }
 
+  state.isFetching = true;
   try {
     const params = new URLSearchParams();
     params.set("filter", state.filter);
@@ -544,11 +569,14 @@ async function fetchSessions() {
       redirectToLogin();
       return;
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || "Failed to load sessions");
     }
 
+    if (state.lastAlertType === "error") {
+      showAlert("");
+    }
     state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
     updateFilterCounts(data.counts);
     populateTestFilter(data.tests);
@@ -563,6 +591,8 @@ async function fetchSessions() {
   } catch (err) {
     document.getElementById("monitor-loading").style.display = "none";
     showAlert(err.message || "Unable to fetch live monitoring sessions.");
+  } finally {
+    state.isFetching = false;
   }
 }
 
@@ -693,7 +723,7 @@ async function openFocusView(attemptId) {
       redirectToLogin();
       return;
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.session) {
       updateFocusFeedDisplay(data.session);
       renderFocusFlags(data.session.flags);
@@ -756,6 +786,33 @@ async function warnSession(attemptId, message) {
   }
 }
 
+function openQuickFlagModal(session) {
+  state.pendingFlagId = session._id;
+  document.getElementById("quick-flag-desc").textContent =
+    `Flag ${session.name} (${session.examName}) for malpractice review.`;
+  document.getElementById("quick-flag-note").value = "";
+  document.getElementById("quick-flag-modal").classList.add("open");
+}
+
+function closeQuickFlagModal() {
+  state.pendingFlagId = null;
+  document.getElementById("quick-flag-modal").classList.remove("open");
+}
+
+function openQuickWarnModal(session) {
+  state.pendingWarnId = session._id;
+  document.getElementById("quick-warn-desc").textContent =
+    `Send a live popup alert to ${session.name} (${session.examName}).`;
+  document.getElementById("quick-warn-message").value =
+    "Please keep your face visible in front of the camera and avoid switching tabs.";
+  document.getElementById("quick-warn-modal").classList.add("open");
+}
+
+function closeQuickWarnModal() {
+  state.pendingWarnId = null;
+  document.getElementById("quick-warn-modal").classList.remove("open");
+}
+
 function openTerminateConfirm(session) {
   state.pendingTerminateId = session._id;
   document.getElementById("confirm-terminate-desc").textContent =
@@ -807,11 +864,26 @@ async function confirmTerminateSession() {
   }
 }
 
+function stopPolling() {
+  state.pollActive = false;
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
 function startPolling() {
-  if (state.pollTimer) clearInterval(state.pollTimer);
+  stopPolling();
   const auto = document.getElementById("monitor-auto-refresh");
   if (!auto || !auto.checked) return;
-  state.pollTimer = setInterval(fetchSessions, 2500);
+  state.pollActive = true;
+  const tick = async () => {
+    if (!state.pollActive) return;
+    await fetchSessions();
+    if (!state.pollActive) return;
+    state.pollTimer = setTimeout(tick, 2500);
+  };
+  state.pollTimer = setTimeout(tick, 2500);
 }
 
 function bindEvents() {
@@ -840,9 +912,8 @@ function bindEvents() {
     if (e.target.checked) {
       fetchSessions();
       startPolling();
-    } else if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
+    } else {
+      stopPolling();
     }
   });
 
@@ -885,6 +956,31 @@ function bindEvents() {
     if (s) openTerminateConfirm(s);
   });
 
+  document.getElementById("cancel-quick-flag-btn").addEventListener("click", closeQuickFlagModal);
+  document.getElementById("confirm-quick-flag-btn").addEventListener("click", async () => {
+    if (!state.pendingFlagId) return;
+    const id = state.pendingFlagId;
+    const note = document.getElementById("quick-flag-note").value.trim();
+    closeQuickFlagModal();
+    await flagSession(id, note);
+  });
+  document.getElementById("quick-flag-modal").addEventListener("click", (e) => {
+    if (e.target.id === "quick-flag-modal") closeQuickFlagModal();
+  });
+
+  document.getElementById("cancel-quick-warn-btn").addEventListener("click", closeQuickWarnModal);
+  document.getElementById("confirm-quick-warn-btn").addEventListener("click", async () => {
+    if (!state.pendingWarnId) return;
+    const msg = document.getElementById("quick-warn-message").value.trim();
+    if (!msg) return showAlert("Warning message is required.");
+    const id = state.pendingWarnId;
+    closeQuickWarnModal();
+    await warnSession(id, msg);
+  });
+  document.getElementById("quick-warn-modal").addEventListener("click", (e) => {
+    if (e.target.id === "quick-warn-modal") closeQuickWarnModal();
+  });
+
   document.getElementById("cancel-terminate-btn").addEventListener("click", closeTerminateConfirm);
   document.getElementById("confirm-terminate-btn").addEventListener("click", confirmTerminateSession);
   document.getElementById("confirm-terminate-modal").addEventListener("click", (e) => {
@@ -893,6 +989,8 @@ function bindEvents() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      closeQuickFlagModal();
+      closeQuickWarnModal();
       closeTerminateConfirm();
       closeFocusView();
     }

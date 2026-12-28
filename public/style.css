@@ -91,6 +91,7 @@ a:hover {
 .brand-mark {
   width: 36px;
   height: 36px;
+  flex-shrink: 0;
   border-radius: 10px;
   background: linear-gradient(135deg, #2563eb, #0ea5e9);
   color: #fff;
@@ -211,6 +212,17 @@ a:hover {
 
 .btn:active {
   transform: translateY(0);
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.btn:disabled:hover {
+  transform: none;
 }
 
 .btn-primary {
@@ -823,6 +835,40 @@ a:hover {
   .camera-pip video {
     height: 84px;
   }
+}
+
+/* Inline code and scrollable docs code blocks */
+code {
+  display: inline;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #1e40af;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  margin: 10px 0;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: #0f172a;
+  color: #e2e8f0;
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+pre code {
+  display: block;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  overflow-wrap: normal;
+  white-space: pre;
 }
 
 @media (max-width: 480px) {

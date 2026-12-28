@@ -18,8 +18,11 @@ let antiCheatInitialized = false;
 let progressSyncTimer = null;
 let heartbeatInterval = null;
 let inFlightSyncPromise = null;
+let inFlightCheatPromise = null;
 let cheatWarningTimer = null;
 let lastViolationAt = 0;
+let hasEnteredFullscreen = false;
+let pendingRetrySubmitReason = null;
 
 const warningSound = new Audio(
   "https://actions.google.com/sounds/v1/alarms/alarm_clock.ogg"
@@ -95,7 +98,6 @@ async function syncProgressToServer({ keepalive = false } = {}) {
       attemptToken: activeAttemptToken,
       answers: userAnswers,
       currentQuestionIndex: index,
-      cheatCount,
     }),
   }).catch(() => {});
   inFlightSyncPromise = req;
@@ -112,6 +114,20 @@ function scheduleProgressSync() {
   progressSyncTimer = setTimeout(() => {
     syncProgressToServer();
   }, 200);
+}
+
+function isCheatLimitReached(count = cheatCount) {
+  if (totalCheatCount === 0) return count >= 1;
+  return totalCheatCount > 0 && count >= totalCheatCount;
+}
+
+function hideSetupFormForError() {
+  const form = document.getElementById("user-form");
+  const gate = document.getElementById("camera-consent-card");
+  const startBtn = document.getElementById("start-btn");
+  if (form) form.style.display = "none";
+  if (gate) gate.style.display = "none";
+  if (startBtn) startBtn.disabled = true;
 }
 
 function showSetupError(msg) {
@@ -164,7 +180,30 @@ function setupCameraConsentGate() {
       enableBtn.disabled = true;
       enableBtn.textContent = "Requesting Camera...";
       try {
-        await window.ProctorClient.requestCamera(previewVideo);
+        const stream = await window.ProctorClient.requestCamera(previewVideo);
+        const track = stream?.getVideoTracks?.()[0];
+        if (track) {
+          track.addEventListener(
+            "ended",
+            () => {
+              const quizSec = document.getElementById("quiz-section");
+              const inSetup = !quizSec || quizSec.style.display === "none";
+              if (!inSetup) return;
+              if (badge) {
+                badge.textContent = "Camera Disconnected";
+                badge.className = "badge badge-red";
+              }
+              if (errBox) {
+                errBox.textContent = "Camera disconnected before start. Please reconnect your camera.";
+                errBox.className = "alert alert-error show";
+              }
+              enableBtn.disabled = false;
+              enableBtn.textContent = "Retry Camera Access";
+              updateCameraGateButtonState();
+            },
+            { once: true }
+          );
+        }
         if (badge) {
           badge.textContent = "Camera Ready";
           badge.className = "badge badge-green";
@@ -280,7 +319,20 @@ function startActiveQuizUI({ remainingOverallSeconds, activeQuestionElapsedSecon
   showQuestion();
   setupAntiCheat();
   startProctorClientSession();
-  requestFullscreen().catch(() => {});
+
+  hasEnteredFullscreen = Boolean(document.fullscreenElement);
+  requestFullscreen()
+    .then(() => {
+      hasEnteredFullscreen = true;
+      const overlay = document.getElementById("fs-exit-overlay");
+      if (overlay) overlay.style.display = "none";
+    })
+    .catch(() => {
+      if (!isLocked && !isSubmitting) {
+        const overlay = document.getElementById("fs-exit-overlay");
+        if (overlay) overlay.style.display = "flex";
+      }
+    });
 
   if (heartbeatInterval) clearInterval(heartbeatInterval);
   heartbeatInterval = setInterval(() => {
@@ -368,7 +420,7 @@ async function tryResumeExistingAttempt() {
       return true;
     }
 
-    if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
+    if (isCheatLimitReached(cheatCount)) {
       await submitAnswers("Auto-submitted (cheat limit exceeded)");
       return true;
     }
@@ -392,44 +444,69 @@ async function tryResumeExistingAttempt() {
 
 async function preloadExamMetadata() {
   const params = new URLSearchParams(window.location.search);
-  const queryName = params.get("name");
+  const queryName = params.get("name")?.trim() || "";
+  const queryId = params.get("id")?.trim() || "";
+
+  let endpoint = null;
   if (queryName) {
     localStorage.setItem("name", queryName);
+    endpoint = `/api/examByName/${encodeURIComponent(queryName)}`;
+  } else if (queryId) {
+    localStorage.removeItem("name");
+    endpoint = `/api/examById/${encodeURIComponent(queryId)}`;
+  } else {
+    const savedName = localStorage.getItem("name")?.trim() || "";
+    if (savedName) {
+      endpoint = `/api/examByName/${encodeURIComponent(savedName)}`;
+    }
   }
 
-  const testName = localStorage.getItem("name");
   const titleEl = document.getElementById("exam-title");
   const descEl = document.getElementById("exam-description");
   const badgesEl = document.getElementById("exam-badges");
   const rulesEl = document.getElementById("exam-custom-rules");
-  const startBtn = document.getElementById("start-btn");
 
-  if (!testName) {
+  if (!endpoint) {
     titleEl.textContent = "No Quiz Selected";
     descEl.textContent = "Please choose a live quiz from the Browse Tests page first.";
-    startBtn.disabled = true;
-    const gate = document.getElementById("camera-consent-card");
-    if (gate) gate.style.display = "none";
+    hideSetupFormForError();
     showSetupError("No quiz selected. Go to Browse Tests to pick a quiz.");
     return;
   }
 
   try {
-    const res = await fetch(`/api/examByName/${encodeURIComponent(testName)}`);
-    if (!res.ok) throw new Error("Quiz not found");
-    const data = await res.json();
+    const res = await fetch(endpoint);
+    const data = await res.json().catch(() => ({}));
+
+    if (res.status === 404) {
+      localStorage.removeItem("name");
+      titleEl.textContent = "Quiz Not Found";
+      descEl.textContent = "This quiz does not exist or may have been removed.";
+      hideSetupFormForError();
+      showSetupError("Quiz not found. Please pick a live test from Browse Tests.");
+      return;
+    }
+
+    if (!res.ok) {
+      titleEl.textContent = "Server Unavailable";
+      descEl.textContent = "";
+      hideSetupFormForError();
+      showSetupError(
+        data.error || "Server or database error while loading this quiz. Please try again."
+      );
+      return;
+    }
 
     if (data.isLive === false) {
-      titleEl.textContent = data.name;
+      titleEl.textContent = data.name || "Quiz Paused";
       descEl.textContent = "This quiz is currently paused.";
-      startBtn.disabled = true;
-      const gate = document.getElementById("camera-consent-card");
-      if (gate) gate.style.display = "none";
-      showSetupError("This quiz is not live right now.");
+      hideSetupFormForError();
+      showSetupError("This quiz is currently paused and not accepting attempts.");
       return;
     }
 
     exam = data;
+    if (data.name) localStorage.setItem("name", data.name);
     questions = Array.isArray(data.questions)
       ? data.questions
       : typeof data.json === "string"
@@ -439,6 +516,11 @@ async function preloadExamMetadata() {
     perQuestionDuration = data.perQuestionDuration || null;
     keyboardPermission = Boolean(data.AllowingKeyboard);
     totalCheatCount = typeof data.cheatCount === "number" ? data.cheatCount : 3;
+
+    const form = document.getElementById("user-form");
+    const gate = document.getElementById("camera-consent-card");
+    if (form) form.style.display = "block";
+    if (gate) gate.style.display = "block";
 
     titleEl.textContent = data.name;
     document.getElementById("header-exam-name").textContent = data.name;
@@ -455,6 +537,7 @@ async function preloadExamMetadata() {
       <span class="badge badge-blue">${questions.length} Questions</span>
       <span class="badge badge-blue">${timingBadge}</span>
       <span class="badge badge-amber">Max Cheat Warnings: ${totalCheatCount}</span>
+      <span class="badge ${keyboardPermission ? "badge-blue" : "badge-amber"}">Keyboard: ${keyboardPermission ? "Allowed" : "Restricted"}</span>
     `;
 
     if (data.Rules && data.Rules.trim()) {
@@ -466,10 +549,8 @@ async function preloadExamMetadata() {
   } catch (err) {
     titleEl.textContent = "Unable to Load Quiz";
     descEl.textContent = "";
-    startBtn.disabled = true;
-    const gate = document.getElementById("camera-consent-card");
-    if (gate) gate.style.display = "none";
-    showSetupError("Could not fetch quiz details. Ensure the server and MongoDB are connected.");
+    hideSetupFormForError();
+    showSetupError("Network error while connecting to the quiz server. Please check your connection and retry.");
   }
 }
 
@@ -547,7 +628,10 @@ function showQuestion() {
 
 function getUserAnswer() {
   if (!questions || !questions[index]) return;
+  const quizSection = document.getElementById("quiz-section");
+  if (!quizSection || quizSection.style.display === "none") return;
   const inputs = document.querySelectorAll(`input[name="q${index}"]`);
+  if (!inputs || inputs.length === 0) return;
   const selected = [];
   inputs.forEach((inp) => {
     if (inp.checked) selected.push(inp.value);
@@ -658,9 +742,12 @@ async function submitAnswers(reason = "Manual submission") {
   }
   getUserAnswer();
 
-  // Wait for any in-flight progress PATCH to finish before submitting
+  // Wait for any in-flight progress PATCH or cheat POST to finish before submitting
   if (inFlightSyncPromise) {
     await inFlightSyncPromise.catch(() => {});
+  }
+  if (inFlightCheatPromise) {
+    await inFlightCheatPromise.catch(() => {});
   }
 
   const name = document.getElementById("name").value.trim();
@@ -721,6 +808,10 @@ async function submitAnswers(reason = "Manual submission") {
     const fsOverlay = document.getElementById("fs-exit-overlay");
     if (fsOverlay) fsOverlay.style.display = "none";
 
+    const retryOverlay = document.getElementById("submit-retry-overlay");
+    if (retryOverlay) retryOverlay.style.display = "none";
+    pendingRetrySubmitReason = null;
+
     sessionStorage.setItem(
       "lastQuizResult",
       JSON.stringify({
@@ -740,13 +831,64 @@ async function submitAnswers(reason = "Manual submission") {
     window.location.href = "/thankyou.html";
   } catch (err) {
     isSubmitting = false;
+    const quizSection = document.getElementById("quiz-section");
+    const quizVisible = quizSection && quizSection.style.display !== "none";
+    const mustStayLocked =
+      quizVisible &&
+      (reason === "Time expired" ||
+        String(reason).startsWith("Auto-submitted") ||
+        (testDuration && timeLeft <= 0) ||
+        isCheatLimitReached(cheatCount));
+
+    if (!quizVisible) {
+      isLocked = false;
+      const startBtn = document.getElementById("start-btn");
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = "Start Assessment";
+      }
+      showSetupError(`Failed to submit quiz: ${err.message}`);
+      return;
+    }
+
+    if (mustStayLocked) {
+      // Keep quiz locked on time-expired / cheat-limit auto-submit and offer clean retry
+      pendingRetrySubmitReason = reason;
+      const fsOverlay = document.getElementById("fs-exit-overlay");
+      if (fsOverlay) fsOverlay.style.display = "none";
+      const retryOverlay = document.getElementById("submit-retry-overlay");
+      const retryMsg = document.getElementById("submit-retry-msg");
+      if (retryMsg) {
+        retryMsg.textContent = `${err.message || "Submission failed."} Your saved answers are safe. Retry submission when ready.`;
+      }
+      if (retryOverlay) {
+        retryOverlay.style.display = "flex";
+      } else {
+        alert(`Failed to submit quiz: ${err.message}`);
+      }
+      return;
+    }
+
+    // Recoverable submission error while test is still active -> restore active timers, heartbeat, and proctor
     isLocked = false;
     if (window.ProctorClient?.setPaused) {
       window.ProctorClient.setPaused(false);
     }
+    if (!heartbeatInterval && activeAttemptId && activeAttemptToken) {
+      heartbeatInterval = setInterval(() => {
+        syncProgressToServer();
+      }, 15000);
+    }
+    if (timeLeft > 0) {
+      if (perQuestionDuration) {
+        perQuestionTimer(timeLeft);
+      } else if (testDuration) {
+        overallTimer(timeLeft);
+      }
+    }
     const fsOverlay = document.getElementById("fs-exit-overlay");
     if (fsOverlay) fsOverlay.style.display = "none";
-    alert(`Failed to submit quiz: ${err.message}`);
+    alert(`Failed to submit quiz: ${err.message}. Your timer and answers remain intact.`);
   }
 }
 
@@ -770,16 +912,24 @@ function showCheatWarning() {
 }
 
 function reportCheating(reason) {
-  fetch("/cheat", {
+  const req = fetch("/cheat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    keepalive: true,
     body: JSON.stringify({
-      studentEmail: document.getElementById("email").value.trim(),
+      attemptId: activeAttemptId,
+      attemptToken: activeAttemptToken,
+      studentEmail: document.getElementById("email")?.value.trim() || "",
       examId: exam?._id,
       eventType: reason,
       description: reason,
+      questionIndex: index,
     }),
   }).catch(() => {});
+  inFlightCheatPromise = req;
+  req.finally(() => {
+    if (inFlightCheatPromise === req) inFlightCheatPromise = null;
+  });
 }
 
 function recordViolation(reason) {
@@ -794,8 +944,8 @@ function recordViolation(reason) {
   showCheatWarning();
   reportCheating(reason);
 
-  if (totalCheatCount > 0 && cheatCount >= totalCheatCount) {
-    // Submit directly without firing a competing progress PATCH
+  if (isCheatLimitReached(cheatCount)) {
+    // Wait briefly via inFlightCheatPromise inside submitAnswers without a competing progress PATCH
     submitAnswers(`Auto-submitted (${reason})`);
     return;
   }
@@ -817,9 +967,14 @@ function setupAntiCheat() {
 
   document.addEventListener("fullscreenchange", () => {
     const overlay = document.getElementById("fs-exit-overlay");
-    if (!document.fullscreenElement && !isLocked && !isSubmitting) {
+    if (document.fullscreenElement) {
+      hasEnteredFullscreen = true;
+      if (overlay) overlay.style.display = "none";
+    } else if (!isLocked && !isSubmitting) {
       if (overlay) overlay.style.display = "flex";
-      recordViolation("Exited fullscreen");
+      if (hasEnteredFullscreen) {
+        recordViolation("Exited fullscreen");
+      }
     } else if (overlay) {
       overlay.style.display = "none";
     }
@@ -830,9 +985,23 @@ function setupAntiCheat() {
     reenterBtn.addEventListener("click", () => {
       requestFullscreen()
         .then(() => {
+          hasEnteredFullscreen = true;
           document.getElementById("fs-exit-overlay").style.display = "none";
         })
         .catch(() => {});
+    });
+  }
+
+  const retrySubmitBtn = document.getElementById("retry-submit-btn");
+  if (retrySubmitBtn) {
+    retrySubmitBtn.addEventListener("click", async () => {
+      if (isSubmitting) return;
+      retrySubmitBtn.disabled = true;
+      retrySubmitBtn.textContent = "Submitting...";
+      const reason = pendingRetrySubmitReason || "Auto-submitted";
+      await submitAnswers(reason);
+      retrySubmitBtn.disabled = false;
+      retrySubmitBtn.textContent = "Retry Submission";
     });
   }
 
@@ -882,15 +1051,32 @@ function setupAntiCheat() {
 
   document.addEventListener("keydown", (e) => {
     if (!keyBlock || isLocked) return;
+    const keyLower = String(e.key || "").toLowerCase();
     const isDevtools =
       e.key === "F12" ||
-      (e.ctrlKey && e.shiftKey && ["I", "J", "C", "i", "j", "c"].includes(e.key)) ||
-      (e.ctrlKey && ["u", "U"].includes(e.key));
+      ((e.ctrlKey || e.metaKey) && (e.shiftKey || e.altKey) && ["i", "j", "c"].includes(keyLower)) ||
+      ((e.ctrlKey || e.metaKey) && keyLower === "u");
 
-    if (isDevtools || !keyboardPermission) {
+    if (isDevtools) {
       e.preventDefault();
-      if (isDevtools) {
-        recordViolation("Developer tools shortcut");
+      recordViolation("Developer tools shortcut");
+      return;
+    }
+
+    if (!keyboardPermission) {
+      const tag = document.activeElement?.tagName;
+      const isInteractiveControl =
+        tag === "BUTTON" ||
+        tag === "A" ||
+        tag === "INPUT" ||
+        tag === "SELECT" ||
+        tag === "TEXTAREA";
+      const isAccessibleNav =
+        e.key === "Tab" ||
+        e.key === "Escape" ||
+        ((e.key === "Enter" || e.key === " ") && isInteractiveControl);
+      if (!isAccessibleNav) {
+        e.preventDefault();
       }
     }
   });
@@ -952,7 +1138,7 @@ document.addEventListener("DOMContentLoaded", () => {
           cameraGranted: true,
         }),
       });
-      const startData = await startRes.json();
+      const startData = await startRes.json().catch(() => ({}));
       if (!startRes.ok || !startData.attemptId || !startData.attemptToken) {
         startBtn.disabled = false;
         startBtn.textContent = "Start Assessment";
@@ -976,6 +1162,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (startData.expired) {
         await submitAnswers("Time expired");
+        return;
+      }
+
+      if (isCheatLimitReached(cheatCount)) {
+        await submitAnswers("Auto-submitted (cheat limit exceeded)");
         return;
       }
 

@@ -1,105 +1,51 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <title>How to Attempt a Test</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <style>
-    body {
-      background: #f7fbff;
-      font-family: "Segoe UI", Arial, sans-serif;
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .container {
-      max-width: 480px;
-      width: 100%;
-      background: #fff;
-      border-radius: 16px;
-      box-shadow: 0 2px 12px rgba(33,150,243,0.07);
-      padding: 32px 18px 24px 18px;
-      margin: 24px 0;
-      text-align: center;
-    }
-    h1 {
-      color: #1769aa;
-      font-size: 1.7em;
-      font-weight: 700;
-      margin-bottom: 10px;
-      letter-spacing: 0.5px;
-    }
-    .steps {
-      text-align: left;
-      margin: 0 auto 18px auto;
-      font-size: 1em;
-      color: #222;
-    }
-    .steps li {
-      margin-bottom: 10px;
-    }
-    .note {
-      background: #eaf6ff;
-      border-left: 3px solid #2196f3;
-      padding: 8px 12px;
-      border-radius: 7px;
-      margin-bottom: 18px;
-      color: #1769aa;
-      font-size: 0.98em;
-    }
-    .attempt-btn {
-      background: #2196f3;
-      color: #fff;
-      border: none;
-      border-radius: 8px;
-      padding: 12px 32px;
-      font-size: 1em;
-      font-weight: 700;
-      cursor: pointer;
-      margin-top: 18px;
-      box-shadow: 0 2px 8px rgba(33,150,243,0.07);
-      letter-spacing: 0.5px;
-      transition: background 0.2s;
-    }
-    .attempt-btn:hover {
-      background: #1769aa;
-    }
-    @media (max-width: 700px) {
-      .container {
-        padding: 12px 2vw;
-        margin: 8px;
-      }
-      h1 {
-        font-size: 1.15em;
-      }
-      .attempt-btn {
-        font-size: 1em;
-        padding: 10px 0;
-        width: 100%;
-      }
-    }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>How to Attempt a Test</h1>
-    <div class="note">
-      Follow these simple steps to securely attempt your online quiz!
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>How to Attempt a Test · Quiz Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell-narrow" style="max-width: 780px">
+      <header class="topbar">
+        <a class="brand" href="/page.html" style="text-decoration: none">
+          <div class="brand-mark">Q</div>
+          <span>Quiz Studio</span>
+        </a>
+        <nav class="topbar-nav">
+          <a class="btn btn-secondary btn-sm" href="/documentation/createTest.html">Admin Guide</a>
+          <a class="btn btn-primary btn-sm" href="/search/search.html">Browse Quizzes</a>
+          <a class="btn btn-secondary btn-sm" href="/page.html">Home</a>
+        </nav>
+      </header>
+
+      <article class="card">
+        <span class="badge badge-green" style="margin-bottom: 10px">Candidate Guide</span>
+        <h1 class="page-title">How to Attempt a Test</h1>
+        <p class="page-subtitle">
+          Follow these steps to find your quiz, enable camera proctoring, and complete your assessment smoothly.
+        </p>
+
+        <ol style="padding-left: 20px; color: var(--text-muted); display: grid; gap: 10px; margin-bottom: 24px">
+          <li>Open <strong>Browse Tests</strong> (<code>/search/search.html</code>) and search by quiz name or keyword, or pick a live quiz directly from the list.</li>
+          <li>Click <strong>Attempt Test</strong> to open the candidate setup screen.</li>
+          <li>Enter your <strong>Full Name</strong>, <strong>Branch</strong>, <strong>Email Address</strong>, <strong>Year</strong>, optional <strong>Student ID</strong>, and the <strong>Unique Access Code</strong> provided by your instructor.</li>
+          <li>Click <strong>Enable Camera Access</strong> and check the proctoring consent box. Only live video (no audio) is shared with the admin during the active session; nothing is permanently recorded.</li>
+          <li>Click <strong>Start Assessment</strong>. Your quiz opens in fullscreen mode with active anti-cheat monitoring.</li>
+          <li>Select your answers (single choice for <code>MCQ</code> or multiple choices for <code>MSQ</code>). Answers save automatically so a page refresh will not lose your progress.</li>
+          <li>Click <strong>Submit Quiz</strong> when finished (or let the timer/violation limit auto-submit securely). Keep your camera connected until submission finishes.</li>
+        </ol>
+
+        <div class="alert alert-info show" style="margin-bottom: 22px">
+          <strong>Proctoring Rules:</strong> Exiting fullscreen, switching tabs, pressing developer tool shortcuts, or disconnecting your webcam is logged on the admin monitoring dashboard. Reaching the maximum cheat warnings limit automatically submits your saved answers.
+        </div>
+
+        <div style="display: flex; gap: 12px; flex-wrap: wrap">
+          <a class="btn btn-primary" href="/search/search.html" style="flex: 1">Browse Live Quizzes</a>
+          <a class="btn btn-secondary" href="/page.html" style="flex: 1">Back to Home</a>
+        </div>
+      </article>
     </div>
-    <ol class="steps">
-      <li>Click the <strong>Attempt</strong> button below to go to the test search page.</li>
-      <li>Enter the test name or keyword to find your quiz.</li>
-      <li>Select your test from the results and click <strong>Attempt</strong>.</li>
-      <li>Fill in your details (such as name and email) if prompted.</li>
-      <li>The test will start in fullscreen mode with anti-cheat enabled.</li>
-      <li>Answer each question within the allotted time.</li>
-      <li>Submit your answers when finished. Your results will be logged automatically.</li>
-    </ol>
-    <button class="attempt-btn" onclick="window.location.href='/search/search.html'">
-      Attempt
-    </button>
-  </div>
-</body>
+  </body>
 </html>

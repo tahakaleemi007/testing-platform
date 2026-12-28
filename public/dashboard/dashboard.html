@@ -108,9 +108,18 @@
             return;
           }
 
-          const tests = await res.json();
+          const tests = await res.json().catch(() => null);
+          if (!res.ok || !Array.isArray(tests)) {
+            const errMsg =
+              (tests && !Array.isArray(tests) && tests.error) ||
+              `Failed to load tests (HTTP ${res.status}).`;
+            alertBox.textContent = errMsg;
+            alertBox.className = "alert show alert-error";
+            testList.innerHTML = `<p style="color:var(--danger); margin:0;">${escapeHtml(errMsg)}</p>`;
+            return;
+          }
 
-          if (!Array.isArray(tests) || tests.length === 0) {
+          if (tests.length === 0) {
             testList.innerHTML = `
               <div class="card-subtle" style="grid-column: 1 / -1; text-align: center; padding: 32px;">
                 <p style="margin: 0 0 12px; color: var(--text-muted);">No tests found for <strong>${escapeHtml(username)}</strong>.</p>
@@ -173,11 +182,11 @@
                 redirectToLogin();
                 return;
               }
-              const result = await delRes.json();
-              if (result.success) {
+              const result = await delRes.json().catch(() => ({}));
+              if (delRes.ok && result.success) {
                 card.remove();
               } else {
-                alertBox.textContent = "Failed to delete test.";
+                alertBox.textContent = result.message || result.error || "Failed to delete test.";
                 alertBox.className = "alert show alert-error";
               }
             });
@@ -194,8 +203,8 @@
                 redirectToLogin();
                 return;
               }
-              const result = await togRes.json();
-              if (result.success) {
+              const result = await togRes.json().catch(() => ({}));
+              if (togRes.ok && result.success) {
                 test.isLive = result.isLive;
                 const badge = card.querySelector(".status-badge");
                 badge.textContent = test.isLive ? "Live" : "Paused";
@@ -204,7 +213,7 @@
                 btn.textContent = test.isLive ? "Pause Test" : "Go Live";
                 btn.className = `btn btn-sm ${test.isLive ? "btn-secondary" : "btn-success"} btn-toggle`;
               } else {
-                alertBox.textContent = "Failed to update test status.";
+                alertBox.textContent = result.message || result.error || "Failed to update test status.";
                 alertBox.className = "alert show alert-error";
               }
             });
@@ -217,7 +226,7 @@
               headers: { Authorization: `Bearer ${token}` },
             });
             if (liveRes.ok) {
-              const liveData = await liveRes.json();
+              const liveData = await liveRes.json().catch(() => ({}));
               const liveLink = document.getElementById("live-monitor-link");
               if (liveLink) {
                 const count = liveData.count ?? 0;

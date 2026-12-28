@@ -198,6 +198,50 @@
       </div>
     </div>
 
+    <!-- Non-blocking Quick Flag Modal -->
+    <div id="quick-flag-modal" class="modal-backdrop" role="dialog" aria-modal="true" style="z-index: 1100">
+      <div class="modal-panel" style="max-width: 440px">
+        <span class="badge badge-amber" style="margin-bottom: 10px">Malpractice Flag</span>
+        <h2 style="margin: 0 0 8px; font-size: 1.2rem">Flag Candidate Session</h2>
+        <p id="quick-flag-desc" style="margin: 0 0 12px; color: var(--text-muted); font-size: 0.9rem"></p>
+        <div class="field">
+          <label class="field-label" for="quick-flag-note">Admin Note (optional)</label>
+          <input
+            class="input"
+            id="quick-flag-note"
+            type="text"
+            placeholder="e.g. Looking repeatedly off-screen or at phone"
+          />
+        </div>
+        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px">
+          <button type="button" class="btn btn-secondary btn-sm" id="cancel-quick-flag-btn">Cancel</button>
+          <button type="button" class="btn btn-primary btn-sm" id="confirm-quick-flag-btn">Save Flag</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Non-blocking Quick Warning Modal -->
+    <div id="quick-warn-modal" class="modal-backdrop" role="dialog" aria-modal="true" style="z-index: 1100">
+      <div class="modal-panel" style="max-width: 440px">
+        <span class="badge badge-blue" style="margin-bottom: 10px">Real-Time Warning</span>
+        <h2 style="margin: 0 0 8px; font-size: 1.2rem">Send Warning Popup</h2>
+        <p id="quick-warn-desc" style="margin: 0 0 12px; color: var(--text-muted); font-size: 0.9rem"></p>
+        <div class="field">
+          <label class="field-label" for="quick-warn-message">Warning Message *</label>
+          <textarea
+            class="textarea"
+            id="quick-warn-message"
+            rows="3"
+            placeholder="Enter warning message for candidate..."
+          ></textarea>
+        </div>
+        <div style="display: flex; gap: 10px; justify-content: flex-end; margin-top: 14px">
+          <button type="button" class="btn btn-secondary btn-sm" id="cancel-quick-warn-btn">Cancel</button>
+          <button type="button" class="btn btn-primary btn-sm" id="confirm-quick-warn-btn">Send Warning</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Confirmation Modal for Terminating Session -->
     <div id="confirm-terminate-modal" class="modal-backdrop" role="dialog" aria-modal="true" style="z-index: 1100">
       <div class="modal-panel" style="max-width: 440px">

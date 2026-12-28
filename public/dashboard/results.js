@@ -308,7 +308,7 @@ async function fetchResults() {
       return;
     }
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.error || "Failed to load results");
     }
@@ -364,7 +364,7 @@ async function openAttemptDetail(attemptId) {
       redirectToLogin();
       return;
     }
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.attempt) {
       throw new Error(data.error || "Failed to load attempt details.");
     }

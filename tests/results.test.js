@@ -17,6 +17,74 @@ const AttemptSession = require("../models/AttemptSession");
 const StudentResponse = require("../models/StudentResponse");
 const CheatEvent = require("../models/CheatEvent");
 
+function getPathValue(obj, dotPath) {
+  return dotPath.split(".").reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+}
+
+function setPathValue(obj, dotPath, value) {
+  const parts = dotPath.split(".");
+  let curr = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (curr[key] == null || typeof curr[key] !== "object") {
+      curr[key] = /^\d+$/.test(parts[i + 1]) ? [] : {};
+    }
+    curr = curr[key];
+  }
+  curr[parts[parts.length - 1]] = value;
+}
+
+function matchesSessionFilter(doc, filter = {}) {
+  for (const [k, cond] of Object.entries(filter)) {
+    const val = getPathValue(doc, k);
+    if (cond && typeof cond === "object" && !Array.isArray(cond) && !(cond instanceof Date)) {
+      if ("$ne" in cond && val === cond.$ne) return false;
+      continue;
+    }
+    if (k === "_id") {
+      if (String(val) !== String(cond)) return false;
+    } else if (val !== cond) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyAtomicUpdate(doc, update = {}) {
+  if (update.$set) {
+    for (const [k, v] of Object.entries(update.$set)) {
+      setPathValue(doc, k, v);
+    }
+  }
+  if (update.$inc) {
+    for (const [k, v] of Object.entries(update.$inc)) {
+      const prev = Number(getPathValue(doc, k)) || 0;
+      setPathValue(doc, k, prev + v);
+    }
+  }
+  if (update.$max) {
+    for (const [k, v] of Object.entries(update.$max)) {
+      const prev = Number(getPathValue(doc, k)) || 0;
+      setPathValue(doc, k, Math.max(prev, v));
+    }
+  }
+  if (update.$push) {
+    for (const [k, v] of Object.entries(update.$push)) {
+      let arr = getPathValue(doc, k);
+      if (!Array.isArray(arr)) {
+        arr = [];
+        setPathValue(doc, k, arr);
+      }
+      if (v && typeof v === "object" && Array.isArray(v.$each)) {
+        arr.push(...v.$each);
+      } else {
+        arr.push(v);
+      }
+    }
+  }
+  return doc;
+}
+
 let server;
 let baseUrl;
 
@@ -60,6 +128,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
   const origSessionFindOne = AttemptSession.findOne;
   const origSessionFind = AttemptSession.find;
   const origSessionFindById = AttemptSession.findById;
+  const origSessionFindOneAndUpdate = AttemptSession.findOneAndUpdate;
   const origSessionSave = AttemptSession.prototype.save;
   const origRespFind = StudentResponse.find;
   const origRespFindById = StudentResponse.findById;
@@ -68,6 +137,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
   const origRespFindByIdAndDelete = StudentResponse.findByIdAndDelete;
   const origSessionDeleteMany = AttemptSession.deleteMany;
   const origCheatDeleteMany = CheatEvent.deleteMany;
+  const origCheatSave = CheatEvent.prototype.save;
 
   const sampleQuestions = [
     { question: "Q1?", a: "One", b: "Two", c: "Three", d: "Four", correct: ["b"] },
@@ -87,6 +157,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
 
   let sessionsStore;
   let responsesStore;
+  let cheatEventsStore;
 
   before(async () => {
     await new Promise((resolve) => {
@@ -105,6 +176,7 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     AttemptSession.findOne = origSessionFindOne;
     AttemptSession.find = origSessionFind;
     AttemptSession.findById = origSessionFindById;
+    AttemptSession.findOneAndUpdate = origSessionFindOneAndUpdate;
     AttemptSession.prototype.save = origSessionSave;
     StudentResponse.find = origRespFind;
     StudentResponse.findById = origRespFindById;
@@ -113,12 +185,14 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     StudentResponse.findByIdAndDelete = origRespFindByIdAndDelete;
     AttemptSession.deleteMany = origSessionDeleteMany;
     CheatEvent.deleteMany = origCheatDeleteMany;
+    CheatEvent.prototype.save = origCheatSave;
     await new Promise((resolve) => server.close(resolve));
   });
 
   beforeEach(() => {
     sessionsStore = new Map();
     responsesStore = new Map();
+    cheatEventsStore = [];
 
     Exam.findOne = async () => sampleExam;
     Exam.findById = async (id) => (String(id) === sampleExam._id ? sampleExam : null);
@@ -127,6 +201,15 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     AttemptSession.findOne = async () => null;
     AttemptSession.find = async () => Array.from(sessionsStore.values());
     AttemptSession.findById = async (id) => sessionsStore.get(String(id)) || null;
+    AttemptSession.findOneAndUpdate = async (filter, update) => {
+      for (const doc of sessionsStore.values()) {
+        if (matchesSessionFilter(doc, filter)) {
+          applyAtomicUpdate(doc, update);
+          return doc;
+        }
+      }
+      return null;
+    };
     AttemptSession.prototype.save = async function () {
       if (!this._id) this._id = `sess-${sessionsStore.size + 1}`;
       const record = this;
@@ -134,7 +217,21 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
       return record;
     };
 
-    StudentResponse.find = async () => Array.from(responsesStore.values());
+    StudentResponse.find = async (filter, projection) => {
+      const list = Array.from(responsesStore.values());
+      if (projection === "-questionBreakdown") {
+        return list.map((doc) => {
+          const copy = { ...(typeof doc.toObject === "function" ? doc.toObject() : doc) };
+          delete copy.questionBreakdown;
+          return copy;
+        });
+      }
+      return list;
+    };
+    CheatEvent.prototype.save = async function () {
+      cheatEventsStore.push(this);
+      return this;
+    };
     StudentResponse.findById = async (id) => responsesStore.get(String(id)) || null;
     StudentResponse.prototype.save = async function () {
       if (!this._id) this._id = `resp-${responsesStore.size + 1}`;
@@ -592,5 +689,51 @@ describe("Test results module, server-side attempt tracking, and admin dashboard
     assert.equal(res.status, 200);
     assert.equal(res.json.marksScored, 3);
     assert.equal(res.json.percentage, 100);
+  });
+
+  it("persists CheatEvent and increments AttemptSession.cheatCount atomically on POST /cheat", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Cheat Tracker",
+        branch: "IT",
+        year: 2,
+        email: "cheattrack@example.com",
+        uniqueCode: "SCI2026",
+        examName: "Sample Science Quiz",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+
+    const cheatRes = await requestJson("POST", "/cheat", {
+      body: {
+        attemptId,
+        attemptToken,
+        studentEmail: "cheattrack@example.com",
+        examId: sampleExam._id,
+        eventType: "Exited fullscreen",
+        description: "Exited fullscreen",
+        questionIndex: 0,
+      },
+    });
+    assert.equal(cheatRes.status, 200);
+    assert.equal(cheatRes.json.ok, true);
+    assert.equal(cheatRes.json.cheatCount, 1);
+    assert.equal(sessionsStore.get(String(attemptId)).cheatCount, 1);
+    assert.equal(cheatEventsStore.length, 1);
+    assert.equal(cheatEventsStore[0].eventType, "fullscreen_exit");
+
+    // Client claiming cheatCount: 0 on submit cannot lower server-recorded violation count
+    const subRes = await requestJson("POST", "/api/attempts/submit", {
+      body: {
+        attemptId,
+        attemptToken,
+        answers: [["b"], [], []],
+        cheatCount: 0,
+      },
+    });
+    assert.equal(subRes.status, 200);
+    const saved = Array.from(responsesStore.values())[0];
+    assert.equal(saved.cheatCount, 1);
   });
 });

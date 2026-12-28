@@ -9,8 +9,19 @@ const TOKEN_EXPIRY = "10h"; // Within 8-12h window
 const LOGIN_WINDOW_MS = Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = Number(process.env.LOGIN_RATE_LIMIT_MAX) || 10;
 
-// In-memory sliding/fixed window rate limiter per IP
+// In-memory fixed-window rate limiter per IP (single-instance memory in serverless deployments)
 const loginAttempts = new Map();
+const MAX_LOGIN_ATTEMPTS_TRACKED = 5000;
+let lastPruneAt = 0;
+
+function pruneExpiredLoginAttempts(now = Date.now()) {
+  for (const [ip, entry] of loginAttempts.entries()) {
+    if (!entry || now > entry.resetAt) {
+      loginAttempts.delete(ip);
+    }
+  }
+  lastPruneAt = now;
+}
 
 function getJwtSecret() {
   const secret = process.env.JWT_SECRET;
@@ -32,6 +43,9 @@ function getClientIp(req) {
 
 function loginRateLimiter(req, res, next) {
   const now = Date.now();
+  if (loginAttempts.size > MAX_LOGIN_ATTEMPTS_TRACKED || now - lastPruneAt > 60000) {
+    pruneExpiredLoginAttempts(now);
+  }
   const ip = getClientIp(req);
   const maxAttempts = Number(process.env.LOGIN_RATE_LIMIT_MAX) || LOGIN_MAX_ATTEMPTS;
   const windowMs = Number(process.env.LOGIN_RATE_LIMIT_WINDOW_MS) || LOGIN_WINDOW_MS;

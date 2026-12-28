@@ -34,6 +34,34 @@
       </div>
     </div>
 
+    <!-- Auto-Submit Retry Overlay (shown when expired/cheat auto-submit fails due to network) -->
+    <div
+      id="submit-retry-overlay"
+      style="
+        display: none;
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.92);
+        backdrop-filter: blur(6px);
+        z-index: 9998;
+        color: #ffffff;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        text-align: center;
+        padding: 24px;
+      "
+    >
+      <div class="card" style="max-width: 440px; color: var(--text); text-align: center">
+        <span class="badge badge-red" style="margin-bottom: 12px">Submission Interrupted</span>
+        <h2 style="margin: 0 0 8px">Unable to Submit Quiz</h2>
+        <p id="submit-retry-msg" style="margin: 0 0 18px; color: var(--text-muted); font-size: 0.95rem">
+          Your saved answers are safe. Check your connection and retry submission.
+        </p>
+        <button id="retry-submit-btn" type="button" class="btn btn-primary btn-block">Retry Submission</button>
+      </div>
+    </div>
+
     <!-- Admin Real-Time Warning Popup -->
     <div
       id="admin-warning-modal"
@@ -104,7 +132,7 @@
           <div class="grid-2">
             <div class="field">
               <label class="field-label" for="unique-code">Unique Access Code *</label>
-              <input class="input" type="text" id="unique-code" placeholder="Enter test access code (e.g. SQL2026)" required />
+              <input class="input" type="text" id="unique-code" placeholder="e.g. SQL2026" required />
             </div>
 
             <div class="field">

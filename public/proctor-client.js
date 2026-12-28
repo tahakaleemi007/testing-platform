@@ -21,12 +21,15 @@
   let cachedIceServers = null;
   let peerConnection = null;
   let activeViewerId = null;
+  let activeOfferSignature = null;
   let appliedAdminCandidateCount = 0;
   let isNegotiatingViewerId = null;
+  let lastFrameUploadAt = 0;
   const shownWarningIds = new Set();
 
   const HEARTBEAT_FAST_MS = 1000;
   const HEARTBEAT_STEADY_MS = 2500;
+  const FRAME_FALLBACK_INTERVAL_MS = 2500;
 
   function describeCameraError(err) {
     if (!global.isSecureContext) {
@@ -124,6 +127,7 @@
       peerConnection = null;
     }
     activeViewerId = null;
+    activeOfferSignature = null;
     appliedAdminCandidateCount = 0;
     isNegotiatingViewerId = null;
   }
@@ -159,11 +163,15 @@
     if (!hasLiveTrack() || !req || !req.offer) return;
     const targetViewerId = req.viewerId || req.focusId;
     if (!targetViewerId) return;
+    const offerSig = `${targetViewerId}:${req.offerId || req.offer?.sdp || ""}`;
 
-    // If already connected or negotiating for this viewerId, only apply new ICE candidates
+    // If already connected or negotiating for this exact offer, only apply new ICE candidates
     if (
       (activeViewerId === targetViewerId || isNegotiatingViewerId === targetViewerId) &&
-      peerConnection
+      activeOfferSignature === offerSig &&
+      peerConnection &&
+      peerConnection.connectionState !== "failed" &&
+      peerConnection.connectionState !== "closed"
     ) {
       await applyNewAdminCandidates(peerConnection, req.adminCandidates);
       return;
@@ -171,11 +179,12 @@
 
     closePeerConnection();
     activeViewerId = targetViewerId;
+    activeOfferSignature = offerSig;
     isNegotiatingViewerId = targetViewerId;
 
     try {
       const iceServers = await ensureIceServers();
-      if (isStopped || activeViewerId !== targetViewerId || !hasLiveTrack()) return;
+      if (isStopped || activeOfferSignature !== offerSig || !hasLiveTrack()) return;
 
       const pc = new RTCPeerConnection({ iceServers });
       peerConnection = pc;
@@ -198,7 +207,7 @@
       });
 
       pc.onicecandidate = (event) => {
-        if (!event.candidate || isStopped || activeViewerId !== targetViewerId) return;
+        if (!event.candidate || isStopped || activeOfferSignature !== offerSig) return;
         const jsonCand = event.candidate.toJSON();
         if (!initialBatchSent) {
           gatheredBatch.push(jsonCand);
@@ -210,6 +219,7 @@
               attemptId: currentAttemptId,
               attemptToken: currentAttemptToken,
               viewerId: targetViewerId,
+              offerId: req.offerId || "",
               candidate: jsonCand,
             }),
           }).catch(() => {});
@@ -248,7 +258,7 @@
         );
       });
 
-      if (isStopped || activeViewerId !== targetViewerId) return;
+      if (isStopped || activeOfferSignature !== offerSig) return;
 
       initialBatchSent = true;
       await fetch("/api/proctor/student-signal", {
@@ -258,12 +268,13 @@
           attemptId: currentAttemptId,
           attemptToken: currentAttemptToken,
           viewerId: targetViewerId,
+          offerId: req.offerId || "",
           answer: pc.localDescription.toJSON(),
           candidates: gatheredBatch,
         }),
       });
     } catch {
-      if (activeViewerId === targetViewerId) closePeerConnection();
+      if (activeOfferSignature === offerSig) closePeerConnection();
     } finally {
       if (isNegotiatingViewerId === targetViewerId) {
         isNegotiatingViewerId = null;
@@ -307,8 +318,38 @@
       (peerConnection.connectionState === "connected" ||
         peerConnection.iceConnectionState === "connected" ||
         peerConnection.iceConnectionState === "completed");
-    const frameDataUrl =
-      cameraStatus === "live" && !isWebRtcConnected ? captureFallbackFrame() : null;
+
+    const nowMs = Date.now();
+    const shouldUploadFallbackFrame =
+      cameraStatus === "live" &&
+      !isWebRtcConnected &&
+      nowMs - lastFrameUploadAt >= FRAME_FALLBACK_INTERVAL_MS;
+
+    const frameDataUrl = shouldUploadFallbackFrame ? captureFallbackFrame() : null;
+    if (frameDataUrl) {
+      lastFrameUploadAt = nowMs;
+      try {
+        const frameRes = await fetch("/api/proctor/frame", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            attemptId: currentAttemptId,
+            attemptToken: currentAttemptToken,
+            frameDataUrl,
+            cameraStatus,
+            connectionHealth,
+          }),
+        });
+        const frameData = await frameRes.json().catch(() => ({}));
+        handleServerSignals(frameData);
+        return;
+      } catch {
+        if (onStatusUICallback && hasLiveTrack()) {
+          onStatusUICallback("degraded", "Network Slow");
+        }
+        return;
+      }
+    }
 
     try {
       const res = await fetch("/api/proctor/status", {
@@ -319,7 +360,6 @@
           attemptToken: currentAttemptToken,
           cameraStatus,
           connectionHealth,
-          ...(frameDataUrl ? { frameDataUrl } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -349,6 +389,7 @@
   function handleDisconnect(previewVideoEl) {
     if (isStopped || isDisconnected) return;
     isDisconnected = true;
+    lastFrameUploadAt = 0;
     closePeerConnection();
     if (onStatusUICallback) {
       onStatusUICallback("disconnected", "Camera Disconnected — attempting reconnection...");
@@ -497,6 +538,7 @@
     currentAttemptToken = null;
     previewVideoRef = null;
     cachedIceServers = null;
+    lastFrameUploadAt = 0;
   }
 
   function setPaused(paused) {

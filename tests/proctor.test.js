@@ -10,9 +10,78 @@ process.env.JWT_SECRET =
 
 const app = require("../server");
 const { getJwtSecret } = require("../routes/auth");
+const { deriveStatusBadge } = require("../routes/proctor");
 const Exam = require("../models/Test");
 const AttemptSession = require("../models/AttemptSession");
 const StudentResponse = require("../models/StudentResponse");
+
+function getPathValue(obj, dotPath) {
+  return dotPath.split(".").reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
+}
+
+function setPathValue(obj, dotPath, value) {
+  const parts = dotPath.split(".");
+  let curr = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const key = parts[i];
+    if (curr[key] == null || typeof curr[key] !== "object") {
+      curr[key] = /^\d+$/.test(parts[i + 1]) ? [] : {};
+    }
+    curr = curr[key];
+  }
+  curr[parts[parts.length - 1]] = value;
+}
+
+function matchesSessionFilter(doc, filter = {}) {
+  for (const [k, cond] of Object.entries(filter)) {
+    const val = getPathValue(doc, k);
+    if (cond && typeof cond === "object" && !Array.isArray(cond) && !(cond instanceof Date)) {
+      if ("$ne" in cond && val === cond.$ne) return false;
+      continue;
+    }
+    if (k === "_id") {
+      if (String(val) !== String(cond)) return false;
+    } else if (val !== cond) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyAtomicUpdate(doc, update = {}) {
+  if (update.$set) {
+    for (const [k, v] of Object.entries(update.$set)) {
+      setPathValue(doc, k, v);
+    }
+  }
+  if (update.$inc) {
+    for (const [k, v] of Object.entries(update.$inc)) {
+      const prev = Number(getPathValue(doc, k)) || 0;
+      setPathValue(doc, k, prev + v);
+    }
+  }
+  if (update.$max) {
+    for (const [k, v] of Object.entries(update.$max)) {
+      const prev = Number(getPathValue(doc, k)) || 0;
+      setPathValue(doc, k, Math.max(prev, v));
+    }
+  }
+  if (update.$push) {
+    for (const [k, v] of Object.entries(update.$push)) {
+      let arr = getPathValue(doc, k);
+      if (!Array.isArray(arr)) {
+        arr = [];
+        setPathValue(doc, k, arr);
+      }
+      if (v && typeof v === "object" && Array.isArray(v.$each)) {
+        arr.push(...v.$each);
+      } else {
+        arr.push(v);
+      }
+    }
+  }
+  return doc;
+}
 
 let server;
 let baseUrl;
@@ -57,6 +126,7 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
   const origSessionFindOne = AttemptSession.findOne;
   const origSessionFind = AttemptSession.find;
   const origSessionFindById = AttemptSession.findById;
+  const origSessionFindOneAndUpdate = AttemptSession.findOneAndUpdate;
   const origSessionSave = AttemptSession.prototype.save;
   const origRespFind = StudentResponse.find;
   const origRespFindById = StudentResponse.findById;
@@ -95,6 +165,7 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     AttemptSession.findOne = origSessionFindOne;
     AttemptSession.find = origSessionFind;
     AttemptSession.findById = origSessionFindById;
+    AttemptSession.findOneAndUpdate = origSessionFindOneAndUpdate;
     AttemptSession.prototype.save = origSessionSave;
     StudentResponse.find = origRespFind;
     StudentResponse.findById = origRespFindById;
@@ -113,6 +184,15 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     AttemptSession.findOne = async () => null;
     AttemptSession.find = async () => Array.from(sessionsStore.values());
     AttemptSession.findById = async (id) => sessionsStore.get(String(id)) || null;
+    AttemptSession.findOneAndUpdate = async (filter, update) => {
+      for (const doc of sessionsStore.values()) {
+        if (matchesSessionFilter(doc, filter)) {
+          applyAtomicUpdate(doc, update);
+          return doc;
+        }
+      }
+      return null;
+    };
     AttemptSession.prototype.save = async function () {
       if (!this._id) this._id = `proc-sess-${sessionsStore.size + 1}`;
       sessionsStore.set(String(this._id), this);
@@ -396,5 +476,151 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     });
     assert.equal(resumeRes.status, 200);
     assert.equal(sessionsStore.get(String(attemptId)).proctor.webrtc.viewerId, "");
+  });
+
+  it("resets answer/candidates and rotates offerId when same viewerId sends a new offer", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Renegotiation User",
+        branch: "CSE",
+        year: 2,
+        email: "reneg@example.com",
+        uniqueCode: "LIVE2026",
+        examName: "Proctored Live Exam",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+    const adminToken = makeAdminToken();
+
+    const offer1 = await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        viewerId: "adm_same_viewer",
+        offer: { type: "offer", sdp: "sdp-1" },
+        candidates: [{ candidate: "cand-a1" }],
+      },
+    });
+    assert.equal(offer1.status, 200);
+    assert.ok(offer1.json.offerId);
+
+    await requestJson("POST", "/api/proctor/student-signal", {
+      body: {
+        attemptId,
+        attemptToken,
+        viewerId: "adm_same_viewer",
+        offerId: offer1.json.offerId,
+        answer: { type: "answer", sdp: "ans-1" },
+        candidates: [{ candidate: "cand-s1" }],
+      },
+    });
+
+    // Send NEW offer with the SAME viewerId
+    const offer2 = await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: {
+        viewerId: "adm_same_viewer",
+        offer: { type: "offer", sdp: "sdp-2" },
+        candidates: [{ candidate: "cand-a2" }],
+      },
+    });
+    assert.equal(offer2.status, 200);
+    assert.notEqual(offer2.json.offerId, offer1.json.offerId);
+
+    const sess = sessionsStore.get(String(attemptId));
+    assert.equal(sess.proctor.webrtc.offer.sdp, "sdp-2");
+    assert.equal(sess.proctor.webrtc.answer, null);
+    assert.deepEqual(sess.proctor.webrtc.studentCandidates, []);
+    assert.equal(sess.proctor.webrtc.adminCandidates.length, 1);
+    assert.equal(sess.proctor.webrtc.adminCandidates[0].candidate, "cand-a2");
+
+    // Stale student answer with offer1's offerId should be rejected cleanly with 409
+    const staleAns = await requestJson("POST", "/api/proctor/student-signal", {
+      body: {
+        attemptId,
+        attemptToken,
+        viewerId: "adm_same_viewer",
+        offerId: offer1.json.offerId,
+        answer: { type: "answer", sdp: "stale-ans" },
+      },
+    });
+    assert.equal(staleAns.status, 409);
+  });
+
+  it("marks stale in_progress sessions as Disconnected even when cameraStatus was still live", async () => {
+    const staleTime = new Date(Date.now() - 35_000);
+    const staleSession = {
+      _id: "stale-sess-1",
+      attemptToken: "tok-stale",
+      name: "Crashed Browser",
+      email: "crashed@example.com",
+      examName: "Proctored Live Exam",
+      status: "in_progress",
+      startedAt: new Date(Date.now() - 120_000),
+      lastSavedAt: staleTime,
+      proctor: {
+        cameraStatus: "live",
+        cameraUpdatedAt: staleTime,
+        frameUpdatedAt: staleTime,
+        connectionHealth: "good",
+      },
+    };
+    sessionsStore.set("stale-sess-1", staleSession);
+
+    assert.equal(deriveStatusBadge(staleSession, Date.now()), "Disconnected");
+
+    const adminToken = makeAdminToken();
+    const listRes = await requestJson("GET", "/api/proctor/sessions?filter=disconnected", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json.sessions.length, 1);
+    assert.equal(listRes.json.sessions[0].statusBadge, "Disconnected");
+    assert.equal(listRes.json.sessions[0].connectionHealth, "offline");
+  });
+
+  it("preserves answers and proctor flags/warnings under concurrent atomic updates", async () => {
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Concurrent Student",
+        branch: "CSE",
+        year: 2,
+        email: "concurrent@example.com",
+        uniqueCode: "LIVE2026",
+        examName: "Proctored Live Exam",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+    const adminToken = makeAdminToken();
+
+    await Promise.all([
+      requestJson("PATCH", `/api/attempts/${attemptId}/progress`, {
+        body: { attemptToken, answers: [["b"], ["c"]], currentQuestionIndex: 1 },
+      }),
+      requestJson("POST", `/api/proctor/sessions/${attemptId}/flag`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { note: "Looking aside" },
+      }),
+      requestJson("POST", `/api/proctor/sessions/${attemptId}/warn`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { message: "Eyes on screen" },
+      }),
+      requestJson("POST", "/api/proctor/frame", {
+        body: {
+          attemptId,
+          attemptToken,
+          frameDataUrl: "data:image/jpeg;base64,/9j/concurrent",
+          cameraStatus: "live",
+        },
+      }),
+    ]);
+
+    const sess = sessionsStore.get(String(attemptId));
+    assert.deepEqual(sess.answers, [["b"], ["c"]]);
+    assert.equal(sess.proctor.flagged, true);
+    assert.equal(sess.proctor.flags.length, 1);
+    assert.equal(sess.proctor.warnings.length, 1);
+    assert.equal(sess.proctor.latestFrame, "data:image/jpeg;base64,/9j/concurrent");
   });
 });

@@ -120,6 +120,7 @@ const attemptSessionSchema = new mongoose.Schema(
       webrtc: {
         viewerId: { type: String, default: "" },
         focusId: { type: String, default: "" },
+        offerId: { type: String, default: "" },
         offer: { type: mongoose.Schema.Types.Mixed, default: null },
         answer: { type: mongoose.Schema.Types.Mixed, default: null },
         adminCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] },

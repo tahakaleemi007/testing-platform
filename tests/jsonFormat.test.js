@@ -22,6 +22,7 @@ const {
   validateAndNormalizeQuestions,
   normalizeQuestions,
 } = require("../utils/normalizeQuestions");
+const { parsePdfQuestions } = require("../routes/uploadTest");
 const Exam = require("../models/Test");
 const StudentResponse = require("../models/StudentResponse");
 
@@ -218,6 +219,9 @@ describe("JSON question format normalization and upload", () => {
     );
     const abcRaw = fs.readFileSync(path.join(__dirname, "../abc.json"), "utf-8");
 
+    const uploadDir = path.join(__dirname, "../uploads");
+    const beforeFiles = fs.existsSync(uploadDir) ? fs.readdirSync(uploadDir) : [];
+
     const res = await uploadMultipart("/api/uploadTest", {
       token: adminToken,
       fields: {
@@ -240,10 +244,68 @@ describe("JSON question format normalization and upload", () => {
     assert.equal(storedQuestions[0].b, "ISRO");
     assert.deepEqual(storedQuestions[0].correct, ["b"]);
 
-    // Clean up uploaded test file created by multer during test
-    if (savedDoc.filePath && fs.existsSync(savedDoc.filePath)) {
-      fs.unlinkSync(savedDoc.filePath);
-    }
+    // Verify temporary multer file was cleaned up automatically in finally block
+    const remainingFiles = fs.existsSync(uploadDir) ? fs.readdirSync(uploadDir) : [];
+    assert.equal(remainingFiles.length, beforeFiles.length);
+  });
+
+  it("cleans up temp file on invalid JSON upload and returns JSON error on unsupported extension", async () => {
+    const adminToken = jwt.sign(
+      { id: "1", username: "admin", role: "admin" },
+      getJwtSecret(),
+      { expiresIn: "8h" }
+    );
+    const uploadDir = path.join(__dirname, "../uploads");
+    const beforeCount = fs.existsSync(uploadDir) ? fs.readdirSync(uploadDir).length : 0;
+
+    const badJsonRes = await uploadMultipart("/api/uploadTest", {
+      token: adminToken,
+      fields: { name: "Malformed", uniqueCode: "BAD1" },
+      fileName: "broken.json",
+      fileContent: "{ not valid json",
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.match(badJsonRes.json.error, /Invalid JSON/i);
+
+    const unsupportedRes = await uploadMultipart("/api/uploadTest", {
+      token: adminToken,
+      fields: { name: "Unsupported", uniqueCode: "BAD2" },
+      fileName: "notes.txt",
+      fileContent: "hello world",
+    });
+    assert.equal(unsupportedRes.status, 400);
+    assert.equal(typeof unsupportedRes.json?.error, "string");
+    assert.match(unsupportedRes.json.error, /Unsupported file type/i);
+
+    const afterCount = fs.existsSync(uploadDir) ? fs.readdirSync(uploadDir).length : 0;
+    assert.equal(afterCount, beforeCount);
+  });
+
+  it("parses PDF questions with Q1./Q2: headers, A./b) options, multi-line text, and MSQ answers", () => {
+    const pdfText = `
+Q1. Which protocol is stateless
+and used on port 80?
+A. HTTP
+of the web
+B. FTP
+C. SSH
+D. SMTP
+Answer: a
+
+q2: Select prime numbers:
+a) 2
+b) 3
+c) 4
+d) 6
+Ans: A, B
+`;
+    const parsed = parsePdfQuestions(pdfText);
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.questions.length, 2);
+    assert.equal(parsed.questions[0].question, "Which protocol is stateless and used on port 80?");
+    assert.equal(parsed.questions[0].a, "HTTP of the web");
+    assert.deepEqual(parsed.questions[0].correct, ["a"]);
+    assert.deepEqual(parsed.questions[1].correct, ["a", "b"]);
   });
 
   it("returns 400 when /api/uploadTest receives invalid question structure JSON", async () => {

@@ -23,9 +23,10 @@ function parseBoundaryDate(val, isEnd) {
  * Normalizes both newly structured StudentResponse records and legacy records
  * so the admin dashboard can display consistent metrics and question breakdowns.
  */
-function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
+function normalizeAttemptRecord(rawDoc, examByNameMap = new Map(), options = {}) {
   const doc =
     rawDoc && typeof rawDoc.toObject === "function" ? rawDoc.toObject() : { ...rawDoc };
+  const includeBreakdown = options.includeBreakdown !== false;
 
   const attemptDate =
     doc.attemptDate || doc.timestamp || doc.startedAt || doc.createdAt || doc.submittedAt || null;
@@ -33,10 +34,19 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
   const startedAt = doc.startedAt || doc.createdAt || attemptDate;
   const submittedAt = doc.submittedAt || doc.timestamp || doc.createdAt || attemptDate;
 
+  const examIdKey = doc.examId ? `id:${String(doc.examId)}` : "";
+  const examKey = String(doc.examName || "").trim().toLowerCase();
+  const matchedExam = (examIdKey && examByNameMap.get(examIdKey)) || examByNameMap.get(examKey);
+  const resolvedExamName = doc.examName || matchedExam?.name || "Unknown Test";
+
+  const hasStoredSummary =
+    typeof doc.totalQuestions === "number" &&
+    doc.totalQuestions > 0 &&
+    typeof doc.marksScored === "number";
   const hasStoredBreakdown =
     Array.isArray(doc.questionBreakdown) && doc.questionBreakdown.length > 0;
 
-  if (hasStoredBreakdown && typeof doc.totalQuestions === "number" && doc.totalQuestions > 0) {
+  if (hasStoredSummary && (!includeBreakdown || hasStoredBreakdown)) {
     return {
       _id: String(doc._id || ""),
       name: doc.name || "Unknown",
@@ -44,7 +54,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
       email: doc.email || "",
       branch: doc.branch || "",
       year: doc.year ?? null,
-      examName: doc.examName || "Unknown Test",
+      examName: resolvedExamName,
       attemptDate,
       timestamp,
       startedAt,
@@ -61,15 +71,13 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
       cheatCount: doc.cheatCount ?? 0,
       submissionReason: doc.submissionReason || "Manual submission",
       proctorSummary: doc.proctorSummary || null,
-      questionBreakdown: doc.questionBreakdown,
+      questionBreakdown: hasStoredBreakdown ? doc.questionBreakdown : [],
     };
   }
 
   // Reconstruct breakdown for legacy StudentResponse documents if the Exam exists
-  const examKey = String(doc.examName || "").trim().toLowerCase();
-  const exam = examByNameMap.get(examKey);
-  if (exam) {
-    const questions = normalizeQuestions(exam.json);
+  if (matchedExam) {
+    const questions = normalizeQuestions(matchedExam.json);
     if (questions.length > 0) {
       const graded = gradeAttempt({
         questions,
@@ -82,7 +90,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
         email: doc.email || "",
         branch: doc.branch || "",
         year: doc.year ?? null,
-        examName: doc.examName || exam.name,
+        examName: resolvedExamName,
         attemptDate,
         timestamp,
         startedAt,
@@ -99,7 +107,7 @@ function normalizeAttemptRecord(rawDoc, examByNameMap = new Map()) {
         cheatCount: doc.cheatCount ?? 0,
         submissionReason: doc.submissionReason || "Manual submission",
         proctorSummary: doc.proctorSummary || null,
-        questionBreakdown: graded.questionBreakdown,
+        questionBreakdown: includeBreakdown ? graded.questionBreakdown : [],
       };
     }
   }

@@ -4,7 +4,12 @@ const cheatEventSchema = new mongoose.Schema({
   studentResponseId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'StudentResponse',
-    required: true,
+    required: false,
+  },
+  attemptId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'AttemptSession',
+    required: false,
   },
   examId: {
     type: mongoose.Schema.Types.ObjectId,

@@ -90,13 +90,13 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ username, password }),
           });
-          const data = await res.json();
+          const data = await res.json().catch(() => ({}));
           if (res.ok && data.token) {
             localStorage.setItem("token", data.token);
             localStorage.setItem("username", data.username || username);
             window.location.href = "/create-test.html";
           } else {
-            showMessage(data.error || "Sign in failed.");
+            showMessage(data.error || `Sign in failed (HTTP ${res.status}).`);
           }
         } catch {
           showMessage("Network error while signing in.");

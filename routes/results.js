@@ -17,7 +17,11 @@ async function buildExamMap(adminUsername) {
   const names = new Set();
 
   for (const exam of Array.isArray(exams) ? exams : []) {
-    if (exam && exam.name) {
+    if (!exam) continue;
+    if (exam._id) {
+      map.set(`id:${String(exam._id)}`, exam);
+    }
+    if (exam.name) {
       map.set(exam.name.trim().toLowerCase(), exam);
       names.add(exam.name);
     }
@@ -29,11 +33,24 @@ async function buildExamMap(adminUsername) {
 router.get("/", async (req, res) => {
   try {
     const { examMap, testNames } = await buildExamMap(req.admin.username);
-    const responses = await StudentResponse.find({});
+    const dbFilter = {};
+    if (typeof req.query.test === "string" && req.query.test.trim()) {
+      const escaped = req.query.test.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      dbFilter.examName = { $regex: new RegExp(`^${escaped}$`, "i") };
+    }
+
+    // Project out bulky questionBreakdown arrays on list requests while keeping answers for any legacy record
+    const responses = await StudentResponse.find(dbFilter, "-questionBreakdown");
     const list = Array.isArray(responses) ? responses : [];
 
+    // Populate dropdown list with all existing test names from StudentResponse if test filter was applied
+    if (dbFilter.examName && list.length === 0) {
+      const allExams = Array.from(testNames);
+      allExams.forEach((n) => testNames.add(n));
+    }
+
     const normalized = list.map((doc) => {
-      const record = normalizeAttemptRecord(doc, examMap);
+      const record = normalizeAttemptRecord(doc, examMap, { includeBreakdown: false });
       if (record.examName) testNames.add(record.examName);
       return record;
     });

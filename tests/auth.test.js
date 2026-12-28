@@ -17,6 +17,8 @@ const { getJwtSecret, clearLoginRateLimit } = require("../routes/auth");
 const { sanitizeQuestionsForStudent, scoreExamSubmission } = require("../server");
 const User = require("../models/User");
 const Exam = require("../models/Test");
+const AttemptSession = require("../models/AttemptSession");
+const StudentResponse = require("../models/StudentResponse");
 
 let server;
 let baseUrl;
@@ -231,7 +233,7 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
     assert.deepEqual(graded, { correctAnswers: 2, scorePercentage: 100, totalQuestions: 2 });
   });
 
-  it("updates test metadata via PATCH /api/updateTest/:id with validation", async () => {
+  it("updates test metadata via PATCH /api/updateTest/:id and cascades examName rename", async () => {
     const adminToken = jwt.sign(
       { id: "admin-1", username: "admin", role: "admin" },
       getJwtSecret(),
@@ -252,40 +254,125 @@ describe("Admin auth, route protection, and student endpoint sanitization", () =
     };
     Exam.findById = async (id) => (id === mockExam._id ? mockExam : null);
 
-    const badRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
-      headers: { Authorization: `Bearer ${adminToken}` },
-      body: { name: "", uniqueCode: "NEW123" },
-    });
-    assert.equal(badRes.status, 400);
+    const origSessionUpdateMany = AttemptSession.updateMany;
+    const origRespUpdateMany = StudentResponse.updateMany;
+    const cascadeCalls = [];
+    AttemptSession.updateMany = async (filter, update) => {
+      cascadeCalls.push({ model: "AttemptSession", filter, update });
+      return { modifiedCount: 1 };
+    };
+    StudentResponse.updateMany = async (filter, update) => {
+      cascadeCalls.push({ model: "StudentResponse", filter, update });
+      return { modifiedCount: 2 };
+    };
 
-    const notFoundRes = await request("PATCH", "/api/updateTest/507f1f77bcf86cd799439099", {
-      headers: { Authorization: `Bearer ${adminToken}` },
-      body: { name: "New Name", uniqueCode: "NEW123" },
-    });
-    assert.equal(notFoundRes.status, 404);
+    try {
+      const badRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { name: "", uniqueCode: "NEW123" },
+      });
+      assert.equal(badRes.status, 400);
 
-    const okRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
-      headers: { Authorization: `Bearer ${adminToken}` },
-      body: {
-        name: "Updated Quiz",
-        description: "Updated desc",
-        uniqueCode: "NEW2026",
-        overallDuration: null,
-        perQuestionDuration: 45,
-        cheatCount: 5,
-        AllowingKeyboard: true,
-        Rules: "Stay focused",
-        isLive: false,
+      const notFoundRes = await request("PATCH", "/api/updateTest/507f1f77bcf86cd799439099", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { name: "New Name", uniqueCode: "NEW123" },
+      });
+      assert.equal(notFoundRes.status, 404);
+
+      const okRes = await request("PATCH", `/api/updateTest/${mockExam._id}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: {
+          name: "Updated Quiz",
+          description: "Updated desc",
+          uniqueCode: "NEW2026",
+          overallDuration: null,
+          perQuestionDuration: 45,
+          cheatCount: 5,
+          AllowingKeyboard: true,
+          Rules: "Stay focused",
+          isLive: false,
+        },
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.json.success, true);
+      assert.equal(mockExam.name, "Updated Quiz");
+      assert.equal(mockExam.uniqueCode, "NEW2026");
+      assert.equal(mockExam.overallDuration, null);
+      assert.equal(mockExam.perQuestionDuration, 45);
+      assert.equal(mockExam.cheatCount, 5);
+      assert.equal(mockExam.AllowingKeyboard, true);
+      assert.equal(mockExam.isLive, false);
+
+      assert.equal(cascadeCalls.length, 2);
+      assert.equal(cascadeCalls[0].update.$set.examName, "Updated Quiz");
+      assert.equal(cascadeCalls[1].update.$set.examName, "Updated Quiz");
+    } finally {
+      AttemptSession.updateMany = origSessionUpdateMany;
+      StudentResponse.updateMany = origRespUpdateMany;
+    }
+  });
+
+  it("supports partial keyword search on GET /api/tests/live?q=... without leaking secrets", async () => {
+    Exam.find = async () => [
+      {
+        _id: "e1",
+        name: "SQL Fundamentals Quiz",
+        description: "Joins and indexes",
+        uniqueCode: "SECRET1",
+        json: JSON.stringify([{ question: "Q1", a: "1", b: "2", correct: ["a"] }]),
+        isLive: true,
       },
-    });
-    assert.equal(okRes.status, 200);
-    assert.equal(okRes.json.success, true);
-    assert.equal(mockExam.name, "Updated Quiz");
-    assert.equal(mockExam.uniqueCode, "NEW2026");
-    assert.equal(mockExam.overallDuration, null);
-    assert.equal(mockExam.perQuestionDuration, 45);
-    assert.equal(mockExam.cheatCount, 5);
-    assert.equal(mockExam.AllowingKeyboard, true);
-    assert.equal(mockExam.isLive, false);
+      {
+        _id: "e2",
+        name: "Python Basics",
+        description: "Lists and dicts",
+        uniqueCode: "SECRET2",
+        json: JSON.stringify([{ question: "Q2", a: "1", b: "2", correct: ["b"] }]),
+        isLive: true,
+      },
+    ];
+
+    const res = await request("GET", "/api/tests/live?q=sql");
+    assert.equal(res.status, 200);
+    assert.equal(Array.isArray(res.json), true);
+    assert.equal(res.json.length, 1);
+    assert.equal(res.json[0].name, "SQL Fundamentals Quiz");
+    assert.equal(res.json[0].uniqueCode, undefined);
+    assert.equal(res.json[0].json, undefined);
+  });
+
+  it("returns 503 on DB-backed API routes when DB connection fails while keeping /api/health and / responsive", async () => {
+    const prevMongoUri = process.env.MONGO_URI;
+    const origConnect = mongoose.connect;
+
+    process.env.MONGO_URI = "mongodb://127.0.0.1:27017/unavailable_db";
+    mongoose.connect = async () => {
+      throw new Error("Connection refused");
+    };
+
+    try {
+      const healthRes = await request("GET", "/api/health");
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.json.status, "ok");
+      assert.equal(healthRes.json.dbConnected, false);
+
+      const pageRes = await request("GET", "/");
+      assert.equal(pageRes.status, 200);
+
+      const apiRes = await request("GET", "/api/tests/live");
+      assert.equal(apiRes.status, 503);
+      assert.equal(apiRes.json.error, "Database unavailable");
+
+      const submitRes = await request("POST", "/submit", { body: {} });
+      assert.equal(submitRes.status, 503);
+      assert.equal(submitRes.json.error, "Database unavailable");
+    } finally {
+      mongoose.connect = origConnect;
+      if (prevMongoUri === undefined) {
+        delete process.env.MONGO_URI;
+      } else {
+        process.env.MONGO_URI = prevMongoUri;
+      }
+    }
   });
 });

@@ -122,7 +122,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         if (submitBtn) {
           submitBtn.disabled = false;

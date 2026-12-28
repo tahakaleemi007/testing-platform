@@ -68,8 +68,9 @@ function deriveStatusBadge(doc, nowMs = Date.now()) {
   }
   const lastSavedMs = doc.lastSavedAt ? new Date(doc.lastSavedAt).getTime() : 0;
   const frameMs = proctor.frameUpdatedAt ? new Date(proctor.frameUpdatedAt).getTime() : 0;
-  const latestActivity = Math.max(lastSavedMs, frameMs);
-  if (latestActivity > 0 && nowMs - latestActivity > 20000 && proctor.cameraStatus !== "live") {
+  const camMs = proctor.cameraUpdatedAt ? new Date(proctor.cameraUpdatedAt).getTime() : 0;
+  const latestActivity = Math.max(lastSavedMs, frameMs, camMs);
+  if (latestActivity > 0 && nowMs - latestActivity > 20000) {
     return "Disconnected";
   }
   return "Live";
@@ -91,16 +92,16 @@ function formatSessionForAdmin(rawDoc, { includeFrame = true, includeDetail = fa
     ? Math.max(0, Math.round((nowMs - new Date(proctor.frameUpdatedAt).getTime()) / 1000))
     : null;
 
+  const statusBadge = deriveStatusBadge(doc, nowMs);
+
   let connectionHealth = proctor.connectionHealth || "good";
   if (doc.status === "submitted" || proctor.terminated) {
     connectionHealth = "offline";
-  } else if (proctor.cameraStatus === "disconnected") {
+  } else if (statusBadge === "Disconnected" || proctor.cameraStatus === "disconnected") {
     connectionHealth = "offline";
   } else if (frameAgeSeconds !== null && frameAgeSeconds > 12) {
     connectionHealth = "degraded";
   }
-
-  const statusBadge = deriveStatusBadge(doc, nowMs);
 
   const summary = {
     _id: String(doc._id || ""),
@@ -168,6 +169,7 @@ function buildWebRtcRequest(proctor) {
   return {
     viewerId: id,
     focusId: id,
+    offerId: webrtc.offerId || "",
     offer: webrtc.offer,
     adminCandidates: Array.isArray(webrtc.adminCandidates) ? webrtc.adminCandidates : [],
     hasAnswer: Boolean(webrtc.answer),
@@ -194,6 +196,8 @@ router.post("/frame", async (req, res) => {
     }
 
     const now = new Date();
+    const $set = { lastSavedAt: now };
+
     if (typeof frameDataUrl === "string" && frameDataUrl.length > 0) {
       if (
         !frameDataUrl.startsWith("data:image/jpeg;base64,") ||
@@ -201,29 +205,42 @@ router.post("/frame", async (req, res) => {
       ) {
         return res.status(400).json({ error: "Invalid or oversized JPEG frame." });
       }
-      session.proctor.latestFrame = frameDataUrl;
-      session.proctor.frameUpdatedAt = now;
+      $set["proctor.latestFrame"] = frameDataUrl;
+      $set["proctor.frameUpdatedAt"] = now;
     }
 
     if (cameraStatus === "live" || cameraStatus === "disconnected") {
-      session.proctor.cameraStatus = cameraStatus;
-      session.proctor.cameraUpdatedAt = now;
+      $set["proctor.cameraStatus"] = cameraStatus;
+      $set["proctor.cameraUpdatedAt"] = now;
     }
     if (["good", "degraded", "offline"].includes(connectionHealth)) {
-      session.proctor.connectionHealth = connectionHealth;
+      $set["proctor.connectionHealth"] = connectionHealth;
     } else if (cameraStatus === "live") {
-      session.proctor.connectionHealth = "good";
+      $set["proctor.connectionHealth"] = "good";
     }
-    session.lastSavedAt = now;
-    await session.save();
 
-    const rawReq = buildWebRtcRequest(session.proctor);
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress", "proctor.terminated": { $ne: true } },
+      { $set },
+      { new: true }
+    );
+    if (!updated) {
+      const latest = await AttemptSession.findById(session._id);
+      return res.json({
+        ok: false,
+        terminated: Boolean(latest?.proctor?.terminated),
+        terminationReason: latest?.proctor?.terminationReason || "Session ended.",
+        pendingWarnings: [],
+      });
+    }
+
+    const rawReq = buildWebRtcRequest(updated.proctor);
     const webrtcRequest = rawReq && !rawReq.hasAnswer ? rawReq : null;
 
     return res.json({
       ok: true,
       terminated: false,
-      pendingWarnings: getPendingWarnings(session.proctor),
+      pendingWarnings: getPendingWarnings(updated.proctor),
       webrtcRequest,
     });
   } catch (err) {
@@ -257,37 +274,51 @@ router.post("/status", async (req, res) => {
 
     const now = new Date();
     const prevStatus = session.proctor.cameraStatus;
+    const $set = { lastSavedAt: now };
+    const updateOps = { $set };
+
     if (["live", "disconnected", "stopped"].includes(cameraStatus)) {
-      session.proctor.cameraStatus = cameraStatus;
-      session.proctor.cameraUpdatedAt = now;
+      $set["proctor.cameraStatus"] = cameraStatus;
+      $set["proctor.cameraUpdatedAt"] = now;
       if (cameraStatus === "disconnected" && prevStatus !== "disconnected") {
-        session.proctor.cameraDisconnectCount =
-          (Number(session.proctor.cameraDisconnectCount) || 0) + 1;
-        session.proctor.connectionHealth = "offline";
+        updateOps.$inc = { "proctor.cameraDisconnectCount": 1 };
+        $set["proctor.connectionHealth"] = "offline";
       } else if (cameraStatus === "live") {
-        session.proctor.connectionHealth = "good";
+        $set["proctor.connectionHealth"] = "good";
       }
     }
     if (["good", "degraded", "offline"].includes(connectionHealth)) {
-      session.proctor.connectionHealth = connectionHealth;
+      $set["proctor.connectionHealth"] = connectionHealth;
     }
     if (
       typeof frameDataUrl === "string" &&
       frameDataUrl.startsWith("data:image/jpeg;base64,") &&
       frameDataUrl.length <= MAX_FRAME_BYTES
     ) {
-      session.proctor.latestFrame = frameDataUrl;
-      session.proctor.frameUpdatedAt = now;
+      $set["proctor.latestFrame"] = frameDataUrl;
+      $set["proctor.frameUpdatedAt"] = now;
     }
 
-    session.lastSavedAt = now;
-    await session.save();
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress", "proctor.terminated": { $ne: true } },
+      updateOps,
+      { new: true }
+    );
+    if (!updated) {
+      const latest = await AttemptSession.findById(session._id);
+      return res.json({
+        ok: false,
+        terminated: Boolean(latest?.proctor?.terminated),
+        terminationReason: latest?.proctor?.terminationReason || "Session ended.",
+        pendingWarnings: [],
+      });
+    }
 
     return res.json({
       ok: true,
       terminated: false,
-      pendingWarnings: getPendingWarnings(session.proctor),
-      webrtcRequest: buildWebRtcRequest(session.proctor),
+      pendingWarnings: getPendingWarnings(updated.proctor),
+      webrtcRequest: buildWebRtcRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -309,16 +340,26 @@ router.post("/warning-ack", async (req, res) => {
     if (session.proctor && Array.isArray(session.proctor.warnings) && Array.isArray(warningIds)) {
       const idSet = new Set(warningIds.map(String));
       const now = new Date();
-      session.proctor.warnings.forEach((w) => {
+      const $set = {};
+      session.proctor.warnings.forEach((w, i) => {
         if (w && idSet.has(String(w.id)) && !w.acknowledgedAt) {
-          w.acknowledgedAt = now;
+          $set[`proctor.warnings.${i}.acknowledgedAt`] = now;
         }
       });
-      await session.save();
+      if (Object.keys($set).length > 0) {
+        await AttemptSession.findOneAndUpdate(
+          { _id: session._id, attemptToken },
+          { $set },
+          { new: true }
+        );
+      }
     }
 
     return res.json({ ok: true });
   } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
     return res.status(500).json({ error: "Failed to acknowledge warnings." });
   }
 });
@@ -326,7 +367,7 @@ router.post("/warning-ack", async (req, res) => {
 // Student WebRTC signaling response (answer + ICE candidates for admin live video)
 router.post("/student-signal", async (req, res) => {
   try {
-    const { attemptId, attemptToken, viewerId, focusId, answer, candidate, candidates } =
+    const { attemptId, attemptToken, viewerId, focusId, offerId, answer, candidate, candidates } =
       req.body || {};
     const targetViewerId = viewerId || focusId;
     const session = await verifyStudentSession(attemptId, attemptToken);
@@ -338,26 +379,43 @@ router.post("/student-signal", async (req, res) => {
     if (!targetViewerId || currentViewerId !== targetViewerId) {
       return res.status(409).json({ error: "Viewer session is no longer active." });
     }
+    const currentOfferId = session.proctor?.webrtc?.offerId || "";
+    if (offerId && currentOfferId && String(offerId) !== String(currentOfferId)) {
+      return res.status(409).json({ error: "Superseded by newer WebRTC offer." });
+    }
 
-    if (answer) {
-      session.proctor.webrtc.answer = answer;
-    }
-    if (!Array.isArray(session.proctor.webrtc.studentCandidates)) {
-      session.proctor.webrtc.studentCandidates = [];
-    }
+    const incomingCandidates = [];
     if (Array.isArray(candidates)) {
       candidates.forEach((c) => {
-        if (c) session.proctor.webrtc.studentCandidates.push(c);
+        if (c) incomingCandidates.push(c);
       });
     }
     if (candidate) {
-      session.proctor.webrtc.studentCandidates.push(candidate);
+      incomingCandidates.push(candidate);
     }
-    session.proctor.webrtc.updatedAt = new Date();
-    await session.save();
+
+    const $set = { "proctor.webrtc.updatedAt": new Date() };
+    if (answer) {
+      $set["proctor.webrtc.answer"] = answer;
+    }
+    const updateOps = { $set };
+    if (incomingCandidates.length > 0) {
+      updateOps.$push = {
+        "proctor.webrtc.studentCandidates": { $each: incomingCandidates },
+      };
+    }
+
+    await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress" },
+      updateOps,
+      { new: true }
+    );
 
     return res.json({ ok: true });
   } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
     return res.status(500).json({ error: "Failed to save student WebRTC signal." });
   }
 });
@@ -372,7 +430,13 @@ router.get("/sessions", async (req, res) => {
     const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
     const testFilter = typeof req.query.test === "string" ? req.query.test.trim().toLowerCase() : "";
 
-    const rawSessions = await AttemptSession.find({});
+    const cutoff = new Date(Date.now() - RECENT_SUBMITTED_WINDOW_MS);
+    const rawSessions = await AttemptSession.find({
+      $or: [
+        { status: "in_progress" },
+        { status: "submitted", submittedAt: { $gte: cutoff } },
+      ],
+    });
     const list = Array.isArray(rawSessions) ? rawSessions : [];
     const nowMs = Date.now();
 
@@ -460,27 +524,29 @@ router.get("/sessions/:attemptId", async (req, res) => {
 
 router.post("/sessions/:attemptId/flag", async (req, res) => {
   try {
-    const session = await AttemptSession.findById(req.params.attemptId);
-    if (!session) {
-      return res.status(404).json({ error: "Session not found." });
-    }
-
     const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 500) : "";
-    if (!session.proctor) session.proctor = {};
-    if (!Array.isArray(session.proctor.flags)) session.proctor.flags = [];
-
-    session.proctor.flagged = true;
-    session.proctor.flags.push({
+    const flagObj = {
       flaggedAt: new Date(),
       note: note || "Flagged by admin during live review",
       flaggedBy: req.admin.username,
-    });
-    await session.save();
+    };
+
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: req.params.attemptId },
+      {
+        $set: { "proctor.flagged": true },
+        $push: { "proctor.flags": flagObj },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ error: "Session not found." });
+    }
 
     return res.json({
       success: true,
       flagged: true,
-      flags: session.proctor.flags,
+      flags: updated.proctor?.flags || [flagObj],
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -497,22 +563,21 @@ router.post("/sessions/:attemptId/warn", async (req, res) => {
       return res.status(400).json({ error: "Warning message is required." });
     }
 
-    const session = await AttemptSession.findById(req.params.attemptId);
-    if (!session || session.status !== "in_progress") {
-      return res.status(404).json({ error: "Active attempt session not found." });
-    }
-
-    if (!session.proctor) session.proctor = {};
-    if (!Array.isArray(session.proctor.warnings)) session.proctor.warnings = [];
-
     const warning = {
       id: crypto.randomBytes(8).toString("hex"),
       message,
       sentAt: new Date(),
       acknowledgedAt: null,
     };
-    session.proctor.warnings.push(warning);
-    await session.save();
+
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: req.params.attemptId, status: "in_progress" },
+      { $push: { "proctor.warnings": warning } },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
 
     return res.json({ success: true, warning });
   } catch (err) {
@@ -536,24 +601,36 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
     }
 
     if (session.status === "submitted") {
-      if (!session.proctor) session.proctor = {};
-      session.proctor.terminated = true;
-      session.proctor.terminationReason = reason;
-      session.proctor.latestFrame = null;
-      await session.save();
+      await AttemptSession.findOneAndUpdate(
+        { _id: session._id },
+        {
+          $set: {
+            "proctor.terminated": true,
+            "proctor.terminationReason": reason,
+            "proctor.latestFrame": null,
+          },
+        },
+        { new: true }
+      );
       return res.json({ success: true, alreadySubmitted: true });
     }
 
     const exam = await Exam.findById(session.examId);
     if (!exam) {
-      session.status = "submitted";
-      session.submittedAt = new Date();
-      if (!session.proctor) session.proctor = {};
-      session.proctor.terminated = true;
-      session.proctor.terminationReason = reason;
-      session.proctor.latestFrame = null;
-      session.proctor.cameraStatus = "stopped";
-      await session.save();
+      await AttemptSession.findOneAndUpdate(
+        { _id: session._id },
+        {
+          $set: {
+            status: "submitted",
+            submittedAt: new Date(),
+            "proctor.terminated": true,
+            "proctor.terminationReason": reason,
+            "proctor.latestFrame": null,
+            "proctor.cameraStatus": "stopped",
+          },
+        },
+        { new: true }
+      );
       return res.json({ success: true });
     }
 
@@ -578,25 +655,33 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
 // Admin WebRTC signaling for Live Monitoring Grid & Focus View
 router.post("/sessions/:attemptId/signal", async (req, res) => {
   try {
-    const { viewerId, focusId, offer, candidate, candidates, close } = req.body || {};
+    const { viewerId, focusId, offerId, offer, candidate, candidates, close } = req.body || {};
     const targetViewerId = viewerId || focusId;
     const session = await AttemptSession.findById(req.params.attemptId);
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
-    if (!session.proctor) session.proctor = {};
+    const now = new Date();
 
     if (close) {
-      session.proctor.webrtc = {
-        viewerId: "",
-        focusId: "",
-        offer: null,
-        answer: null,
-        adminCandidates: [],
-        studentCandidates: [],
-        updatedAt: new Date(),
-      };
-      await session.save();
+      await AttemptSession.findOneAndUpdate(
+        { _id: session._id },
+        {
+          $set: {
+            "proctor.webrtc": {
+              viewerId: "",
+              focusId: "",
+              offerId: "",
+              offer: null,
+              answer: null,
+              adminCandidates: [],
+              studentCandidates: [],
+              updatedAt: now,
+            },
+          },
+        },
+        { new: true }
+      );
       return res.json({ ok: true });
     }
 
@@ -613,30 +698,54 @@ router.post("/sessions/:attemptId/signal", async (req, res) => {
     if (candidate) incomingCandidates.push(candidate);
 
     const existingViewerId =
-      session.proctor.webrtc?.viewerId || session.proctor.webrtc?.focusId;
+      session.proctor?.webrtc?.viewerId || session.proctor?.webrtc?.focusId;
 
-    if (!session.proctor.webrtc || existingViewerId !== targetViewerId) {
-      session.proctor.webrtc = {
-        viewerId: targetViewerId,
-        focusId: targetViewerId,
-        offer: offer || null,
-        answer: null,
-        adminCandidates: incomingCandidates,
-        studentCandidates: [],
-        updatedAt: new Date(),
-      };
-    } else {
-      if (offer) session.proctor.webrtc.offer = offer;
-      if (!Array.isArray(session.proctor.webrtc.adminCandidates)) {
-        session.proctor.webrtc.adminCandidates = [];
-      }
-      incomingCandidates.forEach((c) => session.proctor.webrtc.adminCandidates.push(c));
-      session.proctor.webrtc.updatedAt = new Date();
+    // Reset full WebRTC exchange whenever viewerId changes OR a new offer is sent (renegotiation by same viewerId)
+    if (!session.proctor?.webrtc || existingViewerId !== targetViewerId || offer) {
+      const nextOfferId =
+        typeof offerId === "string" && offerId.trim()
+          ? offerId.trim()
+          : crypto.randomBytes(8).toString("hex");
+      await AttemptSession.findOneAndUpdate(
+        { _id: session._id },
+        {
+          $set: {
+            "proctor.webrtc": {
+              viewerId: targetViewerId,
+              focusId: targetViewerId,
+              offerId: nextOfferId,
+              offer: offer || null,
+              answer: null,
+              adminCandidates: incomingCandidates,
+              studentCandidates: [],
+              updatedAt: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      return res.json({ ok: true, offerId: nextOfferId });
     }
 
-    await session.save();
-    return res.json({ ok: true });
+    const updateOps = {
+      $set: { "proctor.webrtc.updatedAt": now },
+    };
+    if (incomingCandidates.length > 0) {
+      updateOps.$push = {
+        "proctor.webrtc.adminCandidates": { $each: incomingCandidates },
+      };
+    }
+
+    await AttemptSession.findOneAndUpdate(
+      { _id: session._id },
+      updateOps,
+      { new: true }
+    );
+    return res.json({ ok: true, offerId: session.proctor?.webrtc?.offerId || "" });
   } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
     return res.status(500).json({ error: "Failed to update WebRTC signaling." });
   }
 });
@@ -651,18 +760,23 @@ router.get("/sessions/:attemptId/signal", async (req, res) => {
     const currentViewerId = webrtc.viewerId || webrtc.focusId || "";
     const reqViewerId = req.query.viewerId || req.query.focusId;
     if (reqViewerId && currentViewerId !== reqViewerId) {
-      return res.json({ active: false, answer: null, studentCandidates: [] });
+      return res.json({ active: false, offerId: "", answer: null, studentCandidates: [] });
     }
     return res.json({
       active: Boolean(currentViewerId),
       viewerId: currentViewerId,
       focusId: currentViewerId,
+      offerId: webrtc.offerId || "",
       answer: webrtc.answer || null,
       studentCandidates: Array.isArray(webrtc.studentCandidates) ? webrtc.studentCandidates : [],
     });
   } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
     return res.status(500).json({ error: "Failed to read WebRTC signaling." });
   }
 });
 
 module.exports = router;
+module.exports.deriveStatusBadge = deriveStatusBadge;

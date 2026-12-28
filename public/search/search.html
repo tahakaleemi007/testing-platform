@@ -21,16 +21,15 @@
 
       <section class="card" style="margin-bottom: 24px">
         <h1 class="page-title">Find a Quiz</h1>
-        <p class="page-subtitle">Search by exact quiz name or pick from the live quizzes available below.</p>
+        <p class="page-subtitle">Search by quiz name or keyword, or pick from the live quizzes available below.</p>
 
-        <form id="search-form" style="display: flex; gap: 10px; flex-wrap: wrap">
+        <form id="search-form" novalidate style="display: flex; gap: 10px; flex-wrap: wrap">
           <input
             id="search-input"
             class="input"
             type="text"
-            placeholder="e.g. SQL Fundamentals Quiz"
+            placeholder="e.g. SQL or Fundamentals"
             style="flex: 1; min-width: 220px"
-            required
           />
           <button class="btn btn-primary" type="submit">Search</button>
         </form>
@@ -99,25 +98,42 @@
 
       document.getElementById("search-form").addEventListener("submit", async (e) => {
         e.preventDefault();
-        const testName = document.getElementById("search-input").value.trim();
+        const rawInput = document.getElementById("search-input").value;
+        const testName = rawInput.trim();
         const resultDiv = document.getElementById("exam-result");
         resultDiv.innerHTML = "";
-        if (!testName) return;
+
+        if (!testName) {
+          resultDiv.innerHTML = `<div class="alert alert-info show">Please enter a quiz name or keyword to search.</div>`;
+          return;
+        }
 
         try {
-          const res = await fetch(`/api/examByName/${encodeURIComponent(testName)}`);
-          const data = await res.json();
-          if (!res.ok || data.error) {
-            resultDiv.innerHTML = `<div class="alert alert-error show">Test not found. Check the spelling or choose from the live quizzes below.</div>`;
+          const liveRes = await fetch(`/api/tests/live?q=${encodeURIComponent(testName)}`);
+          const liveList = await liveRes.json().catch(() => null);
+          if (liveRes.ok && Array.isArray(liveList) && liveList.length > 0) {
+            const heading = document.createElement("p");
+            heading.style.cssText = "margin:0 0 12px; color:var(--text-muted); font-size:0.9rem; font-weight:600;";
+            heading.textContent = `Showing ${liveList.length} matching live quiz${liveList.length === 1 ? "" : "zes"}`;
+            const grid = document.createElement("div");
+            grid.className = "grid-cards";
+            liveList.forEach((item) => grid.appendChild(renderExamCard({ ...item, isLive: true })));
+            resultDiv.appendChild(heading);
+            resultDiv.appendChild(grid);
             return;
           }
-          if (data.isLive === false) {
+
+          // Check exact name in case quiz exists but is currently paused
+          const exactRes = await fetch(`/api/examByName/${encodeURIComponent(testName)}`);
+          const exactData = await exactRes.json().catch(() => ({}));
+          if (exactRes.ok && exactData && exactData.isLive === false) {
             resultDiv.innerHTML = `<div class="alert alert-error show">This test exists, but it is currently paused (not live).</div>`;
             return;
           }
-          resultDiv.appendChild(renderExamCard(data));
+
+          resultDiv.innerHTML = `<div class="alert alert-error show">No live tests matched "${escapeHtml(testName)}". Check the spelling or choose from the live quizzes below.</div>`;
         } catch {
-          resultDiv.innerHTML = `<div class="alert alert-error show">Error searching for test.</div>`;
+          resultDiv.innerHTML = `<div class="alert alert-error show">Error searching for test. Please try again.</div>`;
         }
       });
 
@@ -126,7 +142,7 @@
         try {
           const res = await fetch("/api/tests/live");
           if (!res.ok) throw new Error();
-          const tests = await res.json();
+          const tests = await res.json().catch(() => null);
           if (!Array.isArray(tests) || tests.length === 0) {
             listDiv.innerHTML = `<p style="color:var(--text-subtle); margin:0;">No live quizzes available right now.</p>`;
             return;

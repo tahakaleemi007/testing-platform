@@ -29,9 +29,12 @@ function computeRemainingOverallSeconds(exam, startedAt, now = new Date()) {
   return Math.max(0, totalAllowed - elapsed);
 }
 
-function flushActiveQuestionTime(session, now = new Date()) {
-  const count = Array.isArray(session.questionTimeMs) ? session.questionTimeMs.length : 0;
-  if (count === 0) return;
+function computeQuestionTimingDelta(session, now = new Date(), fallbackLength = 0) {
+  const existingTimes = Array.isArray(session.questionTimeMs) ? session.questionTimeMs : [];
+  const count = existingTimes.length || fallbackLength;
+  if (count === 0) {
+    return { idx: 0, elapsedMs: 0, times: [], needsArrayInit: false };
+  }
 
   const idx =
     Number.isInteger(session.activeQuestionIndex) &&
@@ -45,10 +48,23 @@ function flushActiveQuestionTime(session, now = new Date()) {
     : new Date(session.startedAt || now);
   const elapsedMs = Math.max(0, now.getTime() - enteredAt.getTime());
 
-  const updatedTimes = [...session.questionTimeMs];
-  updatedTimes[idx] = (Number(updatedTimes[idx]) || 0) + elapsedMs;
-  session.questionTimeMs = updatedTimes;
-  session.activeQuestionEnteredAt = now;
+  const needsArrayInit = existingTimes.length !== count;
+  const times = needsArrayInit ? new Array(count).fill(0) : [...existingTimes];
+  times[idx] = (Number(times[idx]) || 0) + elapsedMs;
+  return { idx, elapsedMs, times, needsArrayInit };
+}
+
+function emptyWebRtcState(now = new Date()) {
+  return {
+    viewerId: "",
+    focusId: "",
+    offerId: "",
+    offer: null,
+    answer: null,
+    adminCandidates: [],
+    studentCandidates: [],
+    updatedAt: now,
+  };
 }
 
 // Start or resume an active student attempt session
@@ -94,49 +110,56 @@ router.post("/start", async (req, res) => {
     });
 
     if (existing && !existing.proctor?.terminated) {
-      if (!Array.isArray(existing.questionTimeMs) || existing.questionTimeMs.length !== totalQuestions) {
-        existing.questionTimeMs = new Array(totalQuestions).fill(0);
-      }
-      flushActiveQuestionTime(existing, now);
-      existing.name = String(name).trim();
-      existing.branch = String(branch).trim();
-      existing.year = parsedYear;
-      if (typeof candidateId === "string" && candidateId.trim()) {
-        existing.candidateId = candidateId.trim();
-      }
-      existing.lastSavedAt = now;
-      if (!existing.proctor) existing.proctor = {};
-      if (cameraGranted === true) {
-        existing.proctor.cameraStatus = "live";
-        existing.proctor.cameraUpdatedAt = now;
-        existing.proctor.connectionHealth = "good";
-      }
-      // Reset stale WebRTC signaling so admin establishes a fresh live stream
-      existing.proctor.webrtc = {
-        viewerId: "",
-        focusId: "",
-        offer: null,
-        answer: null,
-        adminCandidates: [],
-        studentCandidates: [],
-        updatedAt: now,
+      const timing = computeQuestionTimingDelta(existing, now, totalQuestions);
+      const $set = {
+        name: String(name).trim(),
+        branch: String(branch).trim(),
+        year: parsedYear,
+        lastSavedAt: now,
+        activeQuestionEnteredAt: now,
+        // Reset stale WebRTC signaling so admin establishes a fresh live stream
+        "proctor.webrtc": emptyWebRtcState(now),
       };
-      await existing.save();
+      if (typeof candidateId === "string" && candidateId.trim()) {
+        $set.candidateId = candidateId.trim();
+      }
+      if (cameraGranted === true) {
+        $set["proctor.cameraStatus"] = "live";
+        $set["proctor.cameraUpdatedAt"] = now;
+        $set["proctor.connectionHealth"] = "good";
+      }
+      if (timing.needsArrayInit || existing.questionTimeMs?.length !== totalQuestions) {
+        const initTimes = new Array(totalQuestions).fill(0);
+        if (timing.idx < totalQuestions) initTimes[timing.idx] = timing.elapsedMs;
+        $set.questionTimeMs = initTimes;
+      }
 
-      const remainingOverallSeconds = computeRemainingOverallSeconds(exam, existing.startedAt, now);
-      const activeIdx = existing.activeQuestionIndex || 0;
+      const updateOps = { $set };
+      if (!timing.needsArrayInit && existing.questionTimeMs?.length === totalQuestions && totalQuestions > 0) {
+        updateOps.$inc = { [`questionTimeMs.${timing.idx}`]: timing.elapsedMs };
+      }
+
+      const refreshed = await AttemptSession.findOneAndUpdate(
+        { _id: existing._id, status: "in_progress" },
+        updateOps,
+        { new: true }
+      );
+      const target = refreshed || existing;
+
+      const remainingOverallSeconds = computeRemainingOverallSeconds(exam, target.startedAt, now);
+      const activeIdx = target.activeQuestionIndex || 0;
       const activeQuestionElapsedSeconds = Math.floor(
-        (Number(existing.questionTimeMs[activeIdx]) || 0) / 1000
+        (Number(target.questionTimeMs?.[activeIdx]) || 0) / 1000
       );
 
       return res.status(200).json({
-        attemptId: existing._id,
-        attemptToken: existing.attemptToken,
+        attemptId: target._id,
+        attemptToken: target.attemptToken,
         resumed: true,
-        startedAt: existing.startedAt,
+        startedAt: target.startedAt,
         currentQuestionIndex: activeIdx,
-        answers: sanitizeAnswerArray(existing.answers, totalQuestions),
-        cheatCount: existing.cheatCount || 0,
+        answers: sanitizeAnswerArray(target.answers, totalQuestions),
+        cheatCount: target.cheatCount || 0,
         remainingOverallSeconds,
         activeQuestionElapsedSeconds,
         expired: remainingOverallSeconds === 0,
@@ -213,44 +236,51 @@ router.post("/resume", async (req, res) => {
 
     const questions = normalizeQuestions(exam.json);
     const now = new Date();
-    if (!Array.isArray(session.questionTimeMs) || session.questionTimeMs.length !== questions.length) {
-      session.questionTimeMs = new Array(questions.length).fill(0);
-    }
-    flushActiveQuestionTime(session, now);
-    session.lastSavedAt = now;
-    if (!session.proctor) session.proctor = {};
-    session.proctor.webrtc = {
-      viewerId: "",
-      focusId: "",
-      offer: null,
-      answer: null,
-      adminCandidates: [],
-      studentCandidates: [],
-      updatedAt: now,
+    const timing = computeQuestionTimingDelta(session, now, questions.length);
+    const $set = {
+      activeQuestionEnteredAt: now,
+      lastSavedAt: now,
+      "proctor.webrtc": emptyWebRtcState(now),
     };
-    await session.save();
+    const updateOps = { $set };
+    if (!Array.isArray(session.questionTimeMs) || session.questionTimeMs.length !== questions.length) {
+      const initTimes = new Array(questions.length).fill(0);
+      if (timing.idx < questions.length) initTimes[timing.idx] = timing.elapsedMs;
+      $set.questionTimeMs = initTimes;
+    } else if (questions.length > 0) {
+      updateOps.$inc = { [`questionTimeMs.${timing.idx}`]: timing.elapsedMs };
+    }
 
-    const remainingOverallSeconds = computeRemainingOverallSeconds(exam, session.startedAt, now);
-    const activeIdx = session.activeQuestionIndex || 0;
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress" },
+      updateOps,
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ valid: false, error: "Active attempt session not found." });
+    }
+
+    const remainingOverallSeconds = computeRemainingOverallSeconds(exam, updated.startedAt, now);
+    const activeIdx = updated.activeQuestionIndex || 0;
     const activeQuestionElapsedSeconds = Math.floor(
-      (Number(session.questionTimeMs[activeIdx]) || 0) / 1000
+      (Number(updated.questionTimeMs?.[activeIdx]) || 0) / 1000
     );
 
     return res.json({
       valid: true,
-      attemptId: session._id,
-      examName: session.examName,
+      attemptId: updated._id,
+      examName: updated.examName,
       candidate: {
-        name: session.name,
-        candidateId: session.candidateId || "",
-        branch: session.branch,
-        year: session.year,
-        email: session.email,
+        name: updated.name,
+        candidateId: updated.candidateId || "",
+        branch: updated.branch,
+        year: updated.year,
+        email: updated.email,
       },
-      startedAt: session.startedAt,
+      startedAt: updated.startedAt,
       currentQuestionIndex: activeIdx,
-      answers: sanitizeAnswerArray(session.answers, questions.length),
-      cheatCount: session.cheatCount || 0,
+      answers: sanitizeAnswerArray(updated.answers, questions.length),
+      cheatCount: updated.cheatCount || 0,
       remainingOverallSeconds,
       activeQuestionElapsedSeconds,
       expired: remainingOverallSeconds === 0,
@@ -283,32 +313,45 @@ async function handleProgressUpdate(req, res) {
 
     const totalQuestions = Array.isArray(session.questionTimeMs) ? session.questionTimeMs.length : 0;
     const now = new Date();
-    flushActiveQuestionTime(session, now);
+    const timing = computeQuestionTimingDelta(session, now);
 
+    const $set = {
+      activeQuestionEnteredAt: now,
+      lastSavedAt: now,
+    };
     if (
       Number.isInteger(currentQuestionIndex) &&
       currentQuestionIndex >= 0 &&
       currentQuestionIndex < totalQuestions
     ) {
-      session.activeQuestionIndex = currentQuestionIndex;
+      $set.activeQuestionIndex = currentQuestionIndex;
     }
-
     if (Array.isArray(answers)) {
-      session.answers = sanitizeAnswerArray(answers, totalQuestions);
+      $set.answers = sanitizeAnswerArray(answers, totalQuestions);
     }
 
+    const updateOps = { $set };
+    if (totalQuestions > 0) {
+      updateOps.$inc = { [`questionTimeMs.${timing.idx}`]: timing.elapsedMs };
+    }
     if (typeof cheatCount === "number" && Number.isFinite(cheatCount) && cheatCount >= 0) {
-      session.cheatCount = Math.max(session.cheatCount || 0, Math.floor(cheatCount));
+      updateOps.$max = { cheatCount: Math.floor(cheatCount) };
     }
 
-    session.lastSavedAt = now;
-    await session.save();
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress" },
+      updateOps,
+      { new: true }
+    );
+    if (!updated) {
+      return res.json({ saved: false, alreadySubmitted: true });
+    }
 
     return res.json({
       saved: true,
-      currentQuestionIndex: session.activeQuestionIndex,
-      answers: session.answers,
-      cheatCount: session.cheatCount,
+      currentQuestionIndex: updated.activeQuestionIndex,
+      answers: updated.answers,
+      cheatCount: updated.cheatCount,
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -329,16 +372,15 @@ async function completeAttemptSession(
 ) {
   const now = new Date();
   const questions = normalizeQuestions(exam.json);
-  if (!Array.isArray(session.questionTimeMs) || session.questionTimeMs.length !== questions.length) {
-    session.questionTimeMs = new Array(questions.length).fill(0);
-  }
-  flushActiveQuestionTime(session, now);
+  const timing = computeQuestionTimingDelta(session, now, questions.length);
+  const flushedTimes =
+    timing.times.length === questions.length ? timing.times : new Array(questions.length).fill(0);
 
   const finalAnswers = Array.isArray(answers) ? answers : session.answers;
   const graded = gradeAttempt({
     questions,
     answers: finalAnswers,
-    questionTimeMs: session.questionTimeMs,
+    questionTimeMs: flushedTimes,
   });
 
   const startedAt = session.startedAt ? new Date(session.startedAt) : now;
@@ -352,13 +394,64 @@ async function completeAttemptSession(
   const finalTerminationReason =
     terminationReason || existingProctor.terminationReason || "";
 
+  // Atomically transition session to submitted first so concurrent progress/heartbeat/terminate cannot race
+  const claimed = await AttemptSession.findOneAndUpdate(
+    { _id: session._id, status: "in_progress" },
+    {
+      $set: {
+        status: "submitted",
+        submittedAt: now,
+        answers: graded.normalizedAnswers,
+        questionTimeMs: flushedTimes,
+        activeQuestionEnteredAt: now,
+        cheatCount: finalCheatCount,
+        "proctor.cameraStatus": "stopped",
+        "proctor.cameraUpdatedAt": now,
+        "proctor.connectionHealth": "offline",
+        "proctor.latestFrame": null,
+        "proctor.webrtc": emptyWebRtcState(now),
+        ...(terminatedByAdmin
+          ? {
+              "proctor.terminated": true,
+              "proctor.terminationReason": finalTerminationReason,
+            }
+          : {}),
+      },
+    },
+    { new: true }
+  );
+
+  if (!claimed) {
+    const latest = await AttemptSession.findById(session._id);
+    if (latest && latest.studentResponseId) {
+      const existingResp = await StudentResponse.findById(latest.studentResponseId);
+      if (existingResp) {
+        return {
+          graded: {
+            ...graded,
+            marksScored: existingResp.marksScored ?? graded.marksScored,
+            totalMarks: existingResp.totalMarks ?? graded.totalMarks,
+            percentage: existingResp.percentage ?? graded.percentage,
+            correctCount: existingResp.correctCount ?? graded.correctCount,
+            totalQuestions: existingResp.totalQuestions ?? graded.totalQuestions,
+          },
+          totalTimeSeconds: existingResp.totalTimeSeconds ?? totalTimeSeconds,
+          studentResponse: existingResp,
+        };
+      }
+    }
+  }
+
+  const resolvedProctor = claimed?.proctor || existingProctor;
+  const resolvedCheatCount = Math.max(claimed?.cheatCount || 0, finalCheatCount);
+
   const studentResponse = new StudentResponse({
     name: session.name,
     candidateId: session.candidateId || (typeof candidateId === "string" ? candidateId.trim() : ""),
     branch: session.branch,
     year: session.year,
     email: session.email,
-    cheatCount: finalCheatCount,
+    cheatCount: resolvedCheatCount,
     score: graded.percentage,
     answers: graded.normalizedAnswers,
     examId: exam._id,
@@ -383,63 +476,28 @@ async function completeAttemptSession(
         ? "Terminated by admin"
         : "Manual submission",
     proctorSummary: {
-      flagged: Boolean(existingProctor.flagged),
-      flags: Array.isArray(existingProctor.flags)
-        ? existingProctor.flags.map((f) => ({
+      flagged: Boolean(resolvedProctor.flagged),
+      flags: Array.isArray(resolvedProctor.flags)
+        ? resolvedProctor.flags.map((f) => ({
             flaggedAt: f.flaggedAt,
             note: f.note || "",
             flaggedBy: f.flaggedBy || "admin",
           }))
         : [],
-      terminatedByAdmin: Boolean(terminatedByAdmin || existingProctor.terminated),
+      terminatedByAdmin: Boolean(terminatedByAdmin || resolvedProctor.terminated),
       terminationReason: finalTerminationReason,
-      cameraDisconnectCount: Number(existingProctor.cameraDisconnectCount) || 0,
+      cameraDisconnectCount: Number(resolvedProctor.cameraDisconnectCount) || 0,
     },
     questionBreakdown: graded.questionBreakdown,
   });
 
   await studentResponse.save();
 
-  const applyFinalSessionFields = (target) => {
-    target.status = "submitted";
-    target.submittedAt = now;
-    target.answers = graded.normalizedAnswers;
-    target.cheatCount = finalCheatCount;
-    target.studentResponseId = studentResponse._id;
-    if (!target.proctor) target.proctor = {};
-    target.proctor.cameraStatus = "stopped";
-    target.proctor.cameraUpdatedAt = now;
-    target.proctor.connectionHealth = "offline";
-    target.proctor.latestFrame = null; // Never retain webcam frames after exam ends
-    target.proctor.webrtc = {
-      viewerId: "",
-      focusId: "",
-      offer: null,
-      answer: null,
-      adminCandidates: [],
-      studentCandidates: [],
-      updatedAt: now,
-    };
-    if (terminatedByAdmin) {
-      target.proctor.terminated = true;
-      target.proctor.terminationReason = finalTerminationReason;
-    }
-  };
-
-  applyFinalSessionFields(session);
-  try {
-    await session.save();
-  } catch (saveErr) {
-    if (saveErr && saveErr.name === "VersionError") {
-      const latest = await AttemptSession.findById(session._id);
-      if (latest) {
-        applyFinalSessionFields(latest);
-        await latest.save();
-      }
-    } else {
-      throw saveErr;
-    }
-  }
+  await AttemptSession.findOneAndUpdate(
+    { _id: session._id },
+    { $set: { studentResponseId: studentResponse._id } },
+    { new: true }
+  );
 
   return { graded, totalTimeSeconds, studentResponse };
 }
