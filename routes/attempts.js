@@ -409,6 +409,7 @@ async function completeAttemptSession(
         "proctor.cameraUpdatedAt": now,
         "proctor.connectionHealth": "offline",
         "proctor.latestFrame": null,
+        "proctor.fastFrameRequestedAt": null,
         "proctor.videoStream": {
           streamId: "",
           requestedAt: null,

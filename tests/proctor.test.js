@@ -37,6 +37,7 @@ function matchesSessionFilter(doc, filter = {}) {
     const val = getPathValue(doc, k);
     if (cond && typeof cond === "object" && !Array.isArray(cond) && !(cond instanceof Date)) {
       if ("$ne" in cond && val === cond.$ne) return false;
+      if (Array.isArray(cond.$in) && !cond.$in.map(String).includes(String(val))) return false;
       continue;
     }
     if (k === "_id") {
@@ -130,6 +131,7 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
   const origSessionFind = AttemptSession.find;
   const origSessionFindById = AttemptSession.findById;
   const origSessionFindOneAndUpdate = AttemptSession.findOneAndUpdate;
+  const origSessionUpdateMany = AttemptSession.updateMany;
   const origSessionSave = AttemptSession.prototype.save;
   const origRespFind = StudentResponse.find;
   const origRespFindById = StudentResponse.findById;
@@ -169,6 +171,7 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     AttemptSession.find = origSessionFind;
     AttemptSession.findById = origSessionFindById;
     AttemptSession.findOneAndUpdate = origSessionFindOneAndUpdate;
+    AttemptSession.updateMany = origSessionUpdateMany;
     AttemptSession.prototype.save = origSessionSave;
     StudentResponse.find = origRespFind;
     StudentResponse.findById = origRespFindById;
@@ -195,6 +198,16 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
         }
       }
       return null;
+    };
+    AttemptSession.updateMany = async (filter, update) => {
+      let modifiedCount = 0;
+      for (const doc of sessionsStore.values()) {
+        if (matchesSessionFilter(doc, filter)) {
+          applyAtomicUpdate(doc, update);
+          modifiedCount++;
+        }
+      }
+      return { modifiedCount };
     };
     AttemptSession.prototype.save = async function () {
       if (!this._id) this._id = `proc-sess-${sessionsStore.size + 1}`;
@@ -754,5 +767,47 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
       if (prevTurnCred === undefined) delete process.env.TURN_CREDENTIAL;
       else process.env.TURN_CREDENTIAL = prevTurnCred;
     }
+  });
+
+  it("supports WebP frames, enforces admin auth on /live-frames, and signals fastFrameRequest to active students", async () => {
+    const unauth = await requestJson("GET", "/api/proctor/live-frames?ids=s1");
+    assert.equal(unauth.status, 401);
+
+    const startRes = await requestJson("POST", "/api/attempts/start", {
+      body: {
+        name: "Fast Stream Student",
+        branch: "IT",
+        year: 2,
+        email: "fastframe@example.com",
+        uniqueCode: "LIVE2026",
+        examName: "Proctored Live Exam",
+        cameraGranted: true,
+      },
+    });
+    const { attemptId, attemptToken } = startRes.json;
+    const adminToken = makeAdminToken();
+
+    // WebP image data URL accepted
+    const webpFrame = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    const upRes = await requestJson("POST", "/api/proctor/frame", {
+      body: { attemptId, attemptToken, frameDataUrl: webpFrame, cameraStatus: "live" },
+    });
+    assert.equal(upRes.status, 200);
+    assert.equal(upRes.json.fastFrameRequest, null);
+
+    // Admin polls /live-frames -> returns latest WebP frame AND activates fastFrameRequestedAt
+    const liveRes = await requestJson(
+      "GET",
+      `/api/proctor/live-frames?ids=${encodeURIComponent(attemptId)}`,
+      { headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(liveRes.status, 200);
+    assert.equal(liveRes.json.frames[String(attemptId)].frame, webpFrame);
+
+    const nextPoll = await requestJson("POST", "/api/proctor/status", {
+      body: { attemptId, attemptToken, cameraStatus: "live" },
+    });
+    assert.equal(nextPoll.status, 200);
+    assert.deepEqual(nextPoll.json.fastFrameRequest, { active: true });
   });
 });

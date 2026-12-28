@@ -97,6 +97,7 @@ const attemptSessionSchema = new mongoose.Schema(
       },
       latestFrame: { type: String, default: null },
       frameUpdatedAt: { type: Date },
+      fastFrameRequestedAt: { type: Date },
       flagged: { type: Boolean, default: false },
       flags: [
         {

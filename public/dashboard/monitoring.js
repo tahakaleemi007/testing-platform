@@ -51,6 +51,8 @@ const state = {
   pendingTerminateId: null,
   pollTimer: null,
   pollActive: false,
+  fastFrameTimer: null,
+  fastFrameActive: false,
   isFetching: false,
   lastAlertType: "",
   searchTimer: null,
@@ -208,9 +210,9 @@ async function ensureMseRelayForSession(session) {
     return;
   }
 
-  // Wait briefly for fast local/STUN WebRTC first; start relay automatically once failed or >3.5s
-  const ageMs = peer ? Date.now() - (peer.startedAt || 0) : 4000;
-  if (peer && !peer.failed && ageMs < 3500) {
+  // Wait briefly for fast local/STUN WebRTC first; start relay automatically once failed or >2.2s
+  const ageMs = peer ? Date.now() - (peer.startedAt || 0) : 3000;
+  if (peer && !peer.failed && ageMs < 2200) {
     return;
   }
 
@@ -411,11 +413,11 @@ async function ensureMseRelayForSession(session) {
       } catch {}
 
       if (!entry.stopped && mseEntries.get(attemptId) === entry) {
-        entry.pollTimer = setTimeout(pollChunks, 450);
+        entry.pollTimer = setTimeout(pollChunks, 350);
       }
     };
 
-    entry.pollTimer = setTimeout(pollChunks, 450);
+    entry.pollTimer = setTimeout(pollChunks, 350);
   } catch {
     closeMseForAttempt(attemptId);
   }
@@ -516,7 +518,7 @@ async function ensureLiveWebRtcForSession(session) {
     const iceServers = await getIceServers();
     if (peerEntries.get(attemptId) !== peerEntry) return;
 
-    const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
+    const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 6 });
     peerEntry.pc = pc;
     pc.addTransceiver("video", { direction: "recvonly" });
 
@@ -582,13 +584,13 @@ async function ensureLiveWebRtcForSession(session) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
 
-    // Gather initial ICE candidates up to 900ms for STUN/TURN delivery across NATs
+    // Gather initial ICE candidates up to 450ms; trickle delivery handles additional candidates
     await new Promise((resolve) => {
       if (pc.iceGatheringState === "complete") {
         resolve();
         return;
       }
-      const t = setTimeout(resolve, 900);
+      const t = setTimeout(resolve, 450);
       pc.addEventListener(
         "icegatheringstatechange",
         () => {
@@ -747,7 +749,7 @@ function updateCardFeedVisual(card, s, peerEntry, mseEntry) {
     placeholderEl.style.display = "none";
     feedLabelEl.style.display = "block";
     feedLabelEl.textContent =
-      s.frameAgeSeconds !== null ? `Starting video (${s.frameAgeSeconds}s)...` : "Starting video...";
+      s.frameAgeSeconds !== null && s.frameAgeSeconds > 10 ? `Live (${s.frameAgeSeconds}s ago)` : "LIVE";
   } else {
     snapImgEl.style.display = "none";
     feedLabelEl.style.display = "none";
@@ -1034,8 +1036,11 @@ function updateFocusFeedDisplay(session) {
       snapImg.src = session.latestFrame;
       snapImg.style.display = "block";
       placeholder.style.display = "none";
-      tsBadge.style.display = "block";
-      tsBadge.textContent = "Connecting live video...";
+      tsBadge.style.display = "none";
+      if (modeBadge) {
+        modeBadge.textContent = "Live Stream";
+        modeBadge.className = "badge badge-green";
+      }
     } else {
       snapImg.style.display = "none";
       tsBadge.style.display = "none";
@@ -1258,6 +1263,95 @@ function stopPolling() {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
+  stopFastFramePolling();
+}
+
+function stopFastFramePolling() {
+  state.fastFrameActive = false;
+  if (state.fastFrameTimer) {
+    clearTimeout(state.fastFrameTimer);
+    state.fastFrameTimer = null;
+  }
+}
+
+async function pollFastFramesOnce() {
+  const token = getToken();
+  if (!token) return;
+
+  const needIds = state.sessions
+    .filter((s) => {
+      if (s.sessionStatus !== "in_progress" || s.cameraStatus !== "live") return false;
+      const peer = peerEntries.get(s._id);
+      const mse = mseEntries.get(s._id);
+      return !(peer && peer.stream) && !(mse && mse.ready);
+    })
+    .map((s) => s._id);
+
+  if (needIds.length === 0) return;
+
+  try {
+    const res = await fetch(`/api/proctor/live-frames?ids=${encodeURIComponent(needIds.join(","))}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      redirectToLogin();
+      return;
+    }
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    const frames = data.frames || {};
+
+    for (const [id, info] of Object.entries(frames)) {
+      if (!info || !info.frame) continue;
+      const card = cardEntries.get(id);
+      if (!card) continue;
+
+      card.session.latestFrame = info.frame;
+      card.session.frameUpdatedAt = info.frameUpdatedAt || card.session.frameUpdatedAt;
+      card.session.frameAgeSeconds = 0;
+
+      const peer = peerEntries.get(id);
+      const mse = mseEntries.get(id);
+      if (!(peer && peer.stream) && !(mse && mse.ready)) {
+        card.snapImgEl.src = info.frame;
+        card.snapImgEl.style.display = "block";
+        card.placeholderEl.style.display = "none";
+        card.feedLabelEl.style.display = "block";
+        card.feedLabelEl.textContent = "LIVE";
+
+        if (state.focusAttemptId === id) {
+          const snapImg = document.getElementById("focus-snapshot-img");
+          const placeholder = document.getElementById("focus-feed-placeholder");
+          const tsBadge = document.getElementById("focus-feed-timestamp");
+          const modeBadge = document.getElementById("focus-stream-mode");
+          if (snapImg) {
+            snapImg.src = info.frame;
+            snapImg.style.display = "block";
+          }
+          if (placeholder) placeholder.style.display = "none";
+          if (tsBadge) tsBadge.style.display = "none";
+          if (modeBadge) {
+            modeBadge.textContent = "Live Stream";
+            modeBadge.className = "badge badge-green";
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+function startFastFramePolling() {
+  stopFastFramePolling();
+  const auto = document.getElementById("monitor-auto-refresh");
+  if (!auto || !auto.checked) return;
+  state.fastFrameActive = true;
+  const tick = async () => {
+    if (!state.fastFrameActive) return;
+    await pollFastFramesOnce();
+    if (!state.fastFrameActive) return;
+    state.fastFrameTimer = setTimeout(tick, 240);
+  };
+  state.fastFrameTimer = setTimeout(tick, 240);
 }
 
 function startPolling() {
@@ -1272,6 +1366,7 @@ function startPolling() {
     state.pollTimer = setTimeout(tick, 2500);
   };
   state.pollTimer = setTimeout(tick, 2500);
+  startFastFramePolling();
 }
 
 function bindEvents() {

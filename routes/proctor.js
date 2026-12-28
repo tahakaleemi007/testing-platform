@@ -8,11 +8,21 @@ const { completeAttemptSession } = require("./attempts");
 
 const router = express.Router();
 
-const MAX_FRAME_BYTES = 95000; // ~70 KB compressed JPEG
-const MAX_VIDEO_CHUNK_BYTES = 350000; // ~250 KB base64 WebM chunk (~500ms)
+const MAX_FRAME_BYTES = 95000; // ~70 KB compressed JPEG/WebP
+const MAX_VIDEO_CHUNK_BYTES = 350000; // ~250 KB base64 WebM chunk (~400ms)
 const MAX_VIDEO_CHUNKS_STORED = 12;
 const VIDEO_REQUEST_TTL_MS = 15000;
+const FAST_FRAME_REQUEST_TTL_MS = 12000;
 const RECENT_SUBMITTED_WINDOW_MS = 15 * 60 * 1000;
+
+function isValidImageDataUrl(val) {
+  return (
+    typeof val === "string" &&
+    val.length > 0 &&
+    val.length <= MAX_FRAME_BYTES &&
+    (val.startsWith("data:image/jpeg;base64,") || val.startsWith("data:image/webp;base64,"))
+  );
+}
 
 function getIceServers() {
   const servers = [
@@ -197,6 +207,14 @@ function buildVideoStreamRequest(proctor, nowMs = Date.now()) {
   };
 }
 
+function buildFastFrameRequest(proctor, nowMs = Date.now()) {
+  const ts = proctor?.fastFrameRequestedAt;
+  if (!ts) return null;
+  const ageMs = nowMs - new Date(ts).getTime();
+  if (ageMs > FAST_FRAME_REQUEST_TTL_MS) return null;
+  return { active: true };
+}
+
 // Upload compressed periodic JPEG snapshot (overwrites latest frame in-place)
 router.post("/frame", async (req, res) => {
   try {
@@ -220,11 +238,8 @@ router.post("/frame", async (req, res) => {
     const $set = { lastSavedAt: now };
 
     if (typeof frameDataUrl === "string" && frameDataUrl.length > 0) {
-      if (
-        !frameDataUrl.startsWith("data:image/jpeg;base64,") ||
-        frameDataUrl.length > MAX_FRAME_BYTES
-      ) {
-        return res.status(400).json({ error: "Invalid or oversized JPEG frame." });
+      if (!isValidImageDataUrl(frameDataUrl)) {
+        return res.status(400).json({ error: "Invalid or oversized image frame." });
       }
       $set["proctor.latestFrame"] = frameDataUrl;
       $set["proctor.frameUpdatedAt"] = now;
@@ -261,6 +276,7 @@ router.post("/frame", async (req, res) => {
       pendingWarnings: getPendingWarnings(updated.proctor),
       webrtcRequest: buildWebRtcRequest(updated.proctor),
       videoStreamRequest: buildVideoStreamRequest(updated.proctor),
+      fastFrameRequest: buildFastFrameRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -309,11 +325,7 @@ router.post("/status", async (req, res) => {
     if (["good", "degraded", "offline"].includes(connectionHealth)) {
       $set["proctor.connectionHealth"] = connectionHealth;
     }
-    if (
-      typeof frameDataUrl === "string" &&
-      frameDataUrl.startsWith("data:image/jpeg;base64,") &&
-      frameDataUrl.length <= MAX_FRAME_BYTES
-    ) {
+    if (isValidImageDataUrl(frameDataUrl)) {
       $set["proctor.latestFrame"] = frameDataUrl;
       $set["proctor.frameUpdatedAt"] = now;
     }
@@ -339,6 +351,7 @@ router.post("/status", async (req, res) => {
       pendingWarnings: getPendingWarnings(updated.proctor),
       webrtcRequest: buildWebRtcRequest(updated.proctor),
       videoStreamRequest: buildVideoStreamRequest(updated.proctor),
+      fastFrameRequest: buildFastFrameRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -523,6 +536,7 @@ router.post("/video-chunk", async (req, res) => {
       pendingWarnings: getPendingWarnings(updated.proctor),
       webrtcRequest: buildWebRtcRequest(updated.proctor),
       videoStreamRequest: buildVideoStreamRequest(updated.proctor),
+      fastFrameRequest: buildFastFrameRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -536,6 +550,57 @@ router.post("/video-chunk", async (req, res) => {
 // ---------- Admin Live Monitoring & Moderation Endpoints (requireAdmin enforced) ----------
 
 router.use(requireAdmin);
+
+// High-frequency lightweight continuous frame endpoint (used when WebRTC/MSE video is connecting or unsupported)
+router.get("/live-frames", async (req, res) => {
+  try {
+    const rawIds = typeof req.query.ids === "string" ? req.query.ids : "";
+    const idList = Array.from(
+      new Set(
+        rawIds
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 30);
+
+    if (idList.length === 0) {
+      return res.json({ frames: {} });
+    }
+
+    const now = new Date();
+    if (typeof AttemptSession.updateMany === "function") {
+      await AttemptSession.updateMany(
+        { _id: { $in: idList }, status: "in_progress" },
+        { $set: { "proctor.fastFrameRequestedAt": now } }
+      ).catch(() => {});
+    }
+
+    const rawSessions = await AttemptSession.find(
+      { _id: { $in: idList }, status: "in_progress" },
+      "status lastSavedAt proctor.latestFrame proctor.frameUpdatedAt proctor.cameraStatus proctor.cameraUpdatedAt proctor.terminated proctor.flagged proctor.connectionHealth"
+    );
+    const idSet = new Set(idList);
+    const frames = {};
+    for (const s of Array.isArray(rawSessions) ? rawSessions : []) {
+      if (!s || !idSet.has(String(s._id))) continue;
+      const proctor = s.proctor || {};
+      frames[String(s._id)] = {
+        frame: proctor.latestFrame || null,
+        frameUpdatedAt: proctor.frameUpdatedAt || null,
+        statusBadge: deriveStatusBadge(s, now.getTime()),
+        cameraStatus: proctor.cameraStatus || "pending",
+      };
+    }
+
+    return res.json({ frames });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.json({ frames: {} });
+    }
+    return res.status(500).json({ error: "Failed to fetch live frames." });
+  }
+});
 
 router.get("/sessions", async (req, res) => {
   try {
@@ -721,6 +786,7 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
             "proctor.terminated": true,
             "proctor.terminationReason": reason,
             "proctor.latestFrame": null,
+            "proctor.fastFrameRequestedAt": null,
             "proctor.videoStream": {
               streamId: "",
               requestedAt: null,
@@ -747,6 +813,7 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
             "proctor.terminated": true,
             "proctor.terminationReason": reason,
             "proctor.latestFrame": null,
+            "proctor.fastFrameRequestedAt": null,
             "proctor.videoStream": {
               streamId: "",
               requestedAt: null,

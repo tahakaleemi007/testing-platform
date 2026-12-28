@@ -34,10 +34,16 @@
   let videoChunkSeq = 0;
   let videoUploadQueue = Promise.resolve();
 
-  const HEARTBEAT_FAST_MS = 1000;
+  // Continuous low-res frame loop (used during startup & on browsers without WebM MSE like Safari)
+  let fastFrameActive = false;
+  let fastFrameTimer = null;
+  let supportsWebpEncode = null;
+
+  const HEARTBEAT_FAST_MS = 600;
   const HEARTBEAT_STEADY_MS = 2500;
-  const FRAME_FALLBACK_INTERVAL_MS = 3000;
-  const VIDEO_CHUNK_TIMESLICE_MS = 500;
+  const FRAME_FALLBACK_INTERVAL_MS = 2500;
+  const FAST_FRAME_LOOP_GAP_MS = 180;
+  const VIDEO_CHUNK_TIMESLICE_MS = 400;
 
   function describeCameraError(err) {
     if (!global.isSecureContext) {
@@ -196,17 +202,19 @@
     videoChunkSeq = 0;
 
     const mimeType = pickRecorderMimeType();
+    if (!mimeType) return;
     let rec;
     try {
       rec = new MediaRecorder(activeStream, {
         ...(mimeType ? { mimeType } : {}),
-        videoBitsPerSecond: 110000,
+        videoBitsPerSecond: 85000,
       });
     } catch {
       activeVideoStreamId = null;
       return;
     }
     mediaRecorder = rec;
+    stopFastFrameLoop();
     const chosenMime = rec.mimeType || mimeType || "video/webm;codecs=vp8";
 
     rec.ondataavailable = (event) => {
@@ -278,15 +286,85 @@
       if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return null;
       if (!captureCanvas) {
         captureCanvas = document.createElement("canvas");
-        captureCanvas.width = 320;
-        captureCanvas.height = 240;
+        captureCanvas.width = 192;
+        captureCanvas.height = 144;
         captureCtx = captureCanvas.getContext("2d");
       }
-      captureCtx.drawImage(v, 0, 0, 320, 240);
-      return captureCanvas.toDataURL("image/jpeg", 0.4);
+      captureCtx.drawImage(v, 0, 0, 192, 144);
+      if (supportsWebpEncode === null) {
+        const probe = captureCanvas.toDataURL("image/webp", 0.32);
+        supportsWebpEncode = probe.startsWith("data:image/webp;base64,");
+        if (supportsWebpEncode) return probe;
+      } else if (supportsWebpEncode) {
+        return captureCanvas.toDataURL("image/webp", 0.32);
+      }
+      return captureCanvas.toDataURL("image/jpeg", 0.34);
     } catch {
       return null;
     }
+  }
+
+  function stopFastFrameLoop() {
+    fastFrameActive = false;
+    if (fastFrameTimer) {
+      clearTimeout(fastFrameTimer);
+      fastFrameTimer = null;
+    }
+  }
+
+  function startFastFrameLoop() {
+    if (
+      fastFrameActive ||
+      isStopped ||
+      isPaused ||
+      isDisconnected ||
+      !hasLiveTrack() ||
+      isWebRtcConnected() ||
+      activeVideoStreamId
+    ) {
+      return;
+    }
+    fastFrameActive = true;
+
+    const step = async () => {
+      if (
+        !fastFrameActive ||
+        isStopped ||
+        isPaused ||
+        isDisconnected ||
+        !hasLiveTrack() ||
+        isWebRtcConnected() ||
+        activeVideoStreamId
+      ) {
+        stopFastFrameLoop();
+        return;
+      }
+
+      const frameDataUrl = captureFallbackFrame();
+      if (frameDataUrl) {
+        lastFrameUploadAt = Date.now();
+        try {
+          const res = await fetch("/api/proctor/frame", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              attemptId: currentAttemptId,
+              attemptToken: currentAttemptToken,
+              frameDataUrl,
+              cameraStatus: "live",
+              connectionHealth: "good",
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          handleServerSignals(data);
+        } catch {}
+      }
+
+      if (!fastFrameActive || isStopped || isPaused) return;
+      fastFrameTimer = setTimeout(step, FAST_FRAME_LOOP_GAP_MS);
+    };
+
+    step();
   }
 
   async function applyNewAdminCandidates(pc, adminCandidates) {
@@ -326,7 +404,7 @@
       const iceServers = await ensureIceServers();
       if (isStopped || activeOfferSignature !== offerSig || !hasLiveTrack()) return;
 
-      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
+      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 6 });
       peerConnection = pc;
 
       const gatheredBatch = [];
@@ -373,8 +451,9 @@
             clearTimeout(disconnectGraceTimer);
             disconnectGraceTimer = null;
           }
-          // Stop HTTP relay chunks once direct WebRTC video is live
+          // Stop HTTP relay & fast-frame loops once direct WebRTC video is live
           stopVideoRelay();
+          stopFastFrameLoop();
         } else if (pc.connectionState === "disconnected") {
           if (!disconnectGraceTimer) {
             disconnectGraceTimer = setTimeout(() => {
@@ -395,13 +474,13 @@
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      // Gather initial ICE candidates up to 900ms for cross-network STUN/TURN delivery
+      // Gather initial ICE candidates up to 450ms; additional candidates trickle cleanly via /status & /frame
       await new Promise((resolve) => {
         if (pc.iceGatheringState === "complete") {
           resolve();
           return;
         }
-        const timer = setTimeout(resolve, 900);
+        const timer = setTimeout(resolve, 450);
         pc.addEventListener(
           "icegatheringstatechange",
           () => {
@@ -473,6 +552,11 @@
       }
     } else if (activeVideoStreamId) {
       stopVideoRelay();
+    }
+    if (data.fastFrameRequest?.active && !isWebRtcConnected() && !activeVideoStreamId) {
+      startFastFrameLoop();
+    } else if (fastFrameActive && (!data.fastFrameRequest?.active || isWebRtcConnected() || activeVideoStreamId)) {
+      stopFastFrameLoop();
     }
   }
 
@@ -552,6 +636,7 @@
     if (isStopped || isDisconnected) return;
     isDisconnected = true;
     lastFrameUploadAt = 0;
+    stopFastFrameLoop();
     stopVideoRelay();
     closePeerConnection();
     if (onStatusUICallback) {
@@ -688,6 +773,7 @@
   function stop() {
     isStopped = true;
     stopMonitoringTimers();
+    stopFastFrameLoop();
     stopVideoRelay();
     closePeerConnection();
     if (activeStream) {
@@ -708,6 +794,7 @@
   function setPaused(paused) {
     isPaused = Boolean(paused);
     if (isPaused) {
+      stopFastFrameLoop();
       stopVideoRelay();
     }
   }
