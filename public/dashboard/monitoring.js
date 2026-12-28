@@ -57,9 +57,10 @@ const state = {
   cachedIceServers: null,
 };
 
-// Persistent per-candidate card DOM & WebRTC peer connections (prevents video flicker on refresh)
+// Persistent per-candidate card DOM, WebRTC peers & continuous HTTP MSE relays (prevents video flicker on refresh)
 const cardEntries = new Map(); // attemptId -> { cardEl, videoEl, snapImgEl, placeholderEl, badgeEl, metaEl, feedLabelEl, warnBtn, endBtn, session }
-const peerEntries = new Map(); // attemptId -> { pc, stream, signalPoll, appliedCandidateCount, connecting, failed }
+const peerEntries = new Map(); // attemptId -> { pc, stream, viewerId, offerId, startedAt, signalPoll, appliedCandidateCount, connecting, failed }
+const mseEntries = new Map(); // attemptId -> { streamId, mediaSource, objectUrl, sourceBuffer, mimeType, expectedSeq, queue, flushing, trimming, pollTimer, ready, stopped }
 
 function showAlert(msg, type = "error") {
   const box = document.getElementById("monitor-alert");
@@ -115,6 +116,311 @@ async function getIceServers() {
   ];
 }
 
+function base64ToUint8Array(base64) {
+  const bin = atob(base64);
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function canUseMseVideo() {
+  return (
+    typeof MediaSource !== "undefined" &&
+    (MediaSource.isTypeSupported("video/webm;codecs=vp8") ||
+      MediaSource.isTypeSupported("video/webm"))
+  );
+}
+
+function syncFocusStreamFromCard(attemptId) {
+  if (state.focusAttemptId !== attemptId) return;
+  const focusSession = state.sessions.find((s) => s._id === attemptId);
+  if (focusSession) updateFocusFeedDisplay(focusSession);
+}
+
+function closeMseForAttempt(attemptId, { notifyServer = false } = {}) {
+  const entry = mseEntries.get(attemptId);
+  if (!entry) return;
+  entry.stopped = true;
+  if (entry.pollTimer) {
+    clearTimeout(entry.pollTimer);
+    entry.pollTimer = null;
+  }
+  if (entry.mediaSource && entry.mediaSource.readyState === "open") {
+    try {
+      entry.mediaSource.endOfStream();
+    } catch {}
+  }
+  if (entry.captureStream) {
+    try {
+      entry.captureStream.getTracks().forEach((t) => t.stop());
+    } catch {}
+    entry.captureStream = null;
+  }
+  const card = cardEntries.get(attemptId);
+  if (card && card.videoEl && card.videoEl.getAttribute("src") === entry.objectUrl) {
+    card.videoEl.removeAttribute("src");
+    card.videoEl.load();
+  }
+  if (entry.objectUrl) {
+    try {
+      URL.revokeObjectURL(entry.objectUrl);
+    } catch {}
+  }
+  mseEntries.delete(attemptId);
+
+  if (notifyServer) {
+    const token = getToken();
+    if (token) {
+      fetch(`/api/proctor/sessions/${encodeURIComponent(attemptId)}/video-mode`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        keepalive: true,
+        body: JSON.stringify({ enabled: false }),
+      }).catch(() => {});
+    }
+  }
+}
+
+async function ensureMseRelayForSession(session) {
+  const attemptId = session._id;
+  if (!canUseMseVideo()) return;
+  const canStream = session.sessionStatus === "in_progress" && session.cameraStatus === "live";
+  if (!canStream) {
+    closeMseForAttempt(attemptId);
+    return;
+  }
+
+  const peer = peerEntries.get(attemptId);
+  const webrtcConnected =
+    peer &&
+    peer.stream &&
+    (peer.pc?.connectionState === "connected" ||
+      peer.pc?.iceConnectionState === "connected" ||
+      peer.pc?.iceConnectionState === "completed");
+  if (webrtcConnected) {
+    closeMseForAttempt(attemptId, { notifyServer: true });
+    return;
+  }
+
+  // Wait briefly for fast local/STUN WebRTC first; start relay automatically once failed or >3.5s
+  const ageMs = peer ? Date.now() - (peer.startedAt || 0) : 4000;
+  if (peer && !peer.failed && ageMs < 3500) {
+    return;
+  }
+
+  const existing = mseEntries.get(attemptId);
+  if (existing && !existing.stopped) return;
+
+  const token = getToken();
+  if (!token) return;
+
+  const streamId = `vs_${Date.now()}_${++offerSeq}`;
+  const entry = {
+    streamId,
+    mediaSource: null,
+    objectUrl: "",
+    sourceBuffer: null,
+    mimeType: "video/webm;codecs=vp8",
+    expectedSeq: 0,
+    queue: [],
+    flushing: false,
+    trimming: false,
+    pollTimer: null,
+    ready: false,
+    stopped: false,
+    restarting: false,
+  };
+  mseEntries.set(attemptId, entry);
+
+  const flushQueue = () => {
+    if (entry.stopped || entry.flushing || entry.trimming) return;
+    const sb = entry.sourceBuffer;
+    const ms = entry.mediaSource;
+    if (!sb || !ms || ms.readyState !== "open" || sb.updating) return;
+
+    if (entry.queue.length === 0) {
+      // Periodically trim buffer older than 20s so memory stays tiny
+      try {
+        if (sb.buffered.length > 0) {
+          const start = sb.buffered.start(0);
+          const end = sb.buffered.end(sb.buffered.length - 1);
+          if (end - start > 20) {
+            entry.trimming = true;
+            sb.remove(0, end - 8);
+          }
+        }
+      } catch {}
+      return;
+    }
+
+    const nextBytes = entry.queue.shift();
+    entry.flushing = true;
+    try {
+      sb.appendBuffer(nextBytes);
+    } catch {
+      entry.flushing = false;
+      closeMseForAttempt(attemptId);
+    }
+  };
+
+  const attachMediaSource = (mimeType) => {
+    const ms = new MediaSource();
+    entry.mediaSource = ms;
+    entry.mimeType =
+      mimeType && MediaSource.isTypeSupported(mimeType)
+        ? mimeType
+        : MediaSource.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : "video/webm";
+    entry.objectUrl = URL.createObjectURL(ms);
+
+    ms.addEventListener("sourceopen", () => {
+      if (entry.stopped || entry.mediaSource !== ms) return;
+      try {
+        const sb = ms.addSourceBuffer(entry.mimeType);
+        sb.mode = "segments";
+        entry.sourceBuffer = sb;
+        sb.addEventListener("updateend", () => {
+          entry.flushing = false;
+          entry.trimming = false;
+          if (entry.stopped) return;
+
+          const card = cardEntries.get(attemptId);
+          if (card && card.videoEl) {
+            if (sb.buffered.length > 0) {
+              const bStart = sb.buffered.start(0);
+              const bEnd = sb.buffered.end(sb.buffered.length - 1);
+              if (card.videoEl.currentTime < bStart || bEnd - card.videoEl.currentTime > 1.8) {
+                card.videoEl.currentTime = Math.max(bStart, bEnd - 0.2);
+              }
+            }
+            if (!entry.ready) {
+              entry.ready = true;
+              updateCardFeedVisual(card, card.session, peerEntries.get(attemptId), entry);
+            } else if (card.videoEl.paused) {
+              card.videoEl.play().catch(() => {});
+            }
+            syncFocusStreamFromCard(attemptId);
+          }
+          flushQueue();
+        });
+        flushQueue();
+      } catch {
+        closeMseForAttempt(attemptId);
+      }
+    });
+
+    const card = cardEntries.get(attemptId);
+    if (card && card.videoEl && !peerEntries.get(attemptId)?.stream) {
+      if (card.videoEl.srcObject) {
+        card.videoEl.srcObject = null;
+      }
+      card.videoEl.muted = true;
+      card.videoEl.playsInline = true;
+      card.videoEl.src = entry.objectUrl;
+      updateCardFeedVisual(card, card.session, peerEntries.get(attemptId), entry);
+    }
+  };
+
+  try {
+    const startRes = await fetch(
+      `/api/proctor/sessions/${encodeURIComponent(attemptId)}/video-mode`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ enabled: true, streamId }),
+      }
+    );
+    if (!startRes.ok || entry.stopped || mseEntries.get(attemptId) !== entry) {
+      closeMseForAttempt(attemptId);
+      return;
+    }
+
+    const pollChunks = async () => {
+      if (entry.stopped || mseEntries.get(attemptId) !== entry) return;
+      const p = peerEntries.get(attemptId);
+      if (
+        p &&
+        p.stream &&
+        (p.pc?.connectionState === "connected" ||
+          p.pc?.iceConnectionState === "connected" ||
+          p.pc?.iceConnectionState === "completed")
+      ) {
+        closeMseForAttempt(attemptId, { notifyServer: true });
+        return;
+      }
+
+      try {
+        const afterSeq = entry.expectedSeq - 1;
+        const vidRes = await fetch(
+          `/api/proctor/sessions/${encodeURIComponent(attemptId)}/video?streamId=${encodeURIComponent(
+            streamId
+          )}&afterSeq=${afterSeq}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (vidRes.status === 401) {
+          redirectToLogin();
+          return;
+        }
+        if (vidRes.ok) {
+          const vidData = await vidRes.json().catch(() => ({}));
+          if (!vidData.active) {
+            if (vidData.streamId && vidData.streamId !== streamId) {
+              closeMseForAttempt(attemptId);
+              return;
+            }
+          } else {
+            if (
+              entry.expectedSeq > 0 &&
+              typeof vidData.firstStoredSeq === "number" &&
+              vidData.firstStoredSeq > entry.expectedSeq &&
+              !entry.restarting
+            ) {
+              entry.restarting = true;
+              closeMseForAttempt(attemptId);
+              ensureMseRelayForSession(session);
+              return;
+            }
+
+            if (!entry.mediaSource && vidData.initChunk?.data) {
+              attachMediaSource(vidData.mimeType);
+              entry.queue.push(base64ToUint8Array(vidData.initChunk.data));
+              entry.expectedSeq = 1;
+            }
+
+            if (Array.isArray(vidData.chunks) && vidData.chunks.length > 0) {
+              for (const c of vidData.chunks) {
+                if (c.seq === entry.expectedSeq) {
+                  entry.queue.push(base64ToUint8Array(c.data));
+                  entry.expectedSeq++;
+                }
+              }
+            }
+            flushQueue();
+          }
+        }
+      } catch {}
+
+      if (!entry.stopped && mseEntries.get(attemptId) === entry) {
+        entry.pollTimer = setTimeout(pollChunks, 450);
+      }
+    };
+
+    entry.pollTimer = setTimeout(pollChunks, 450);
+  } catch {
+    closeMseForAttempt(attemptId);
+  }
+}
+
 function closePeerForAttempt(attemptId, { notifyServer = false } = {}) {
   const entry = peerEntries.get(attemptId);
   if (!entry) return;
@@ -126,8 +432,9 @@ function closePeerForAttempt(attemptId, { notifyServer = false } = {}) {
   }
   peerEntries.delete(attemptId);
 
+  const mse = mseEntries.get(attemptId);
   const card = cardEntries.get(attemptId);
-  if (card && card.videoEl) {
+  if (card && card.videoEl && (!mse || !mse.ready)) {
     card.videoEl.srcObject = null;
     card.videoEl.style.display = "none";
   }
@@ -141,6 +448,7 @@ function closePeerForAttempt(attemptId, { notifyServer = false } = {}) {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
+        keepalive: true,
         body: JSON.stringify({ close: true }),
       }).catch(() => {});
     }
@@ -149,11 +457,15 @@ function closePeerForAttempt(attemptId, { notifyServer = false } = {}) {
 
 async function ensureLiveWebRtcForSession(session) {
   const attemptId = session._id;
-  if (typeof RTCPeerConnection === "undefined") return;
+  if (typeof RTCPeerConnection === "undefined") {
+    ensureMseRelayForSession(session);
+    return;
+  }
 
   const canStream = session.sessionStatus === "in_progress" && session.cameraStatus === "live";
   if (!canStream) {
     closePeerForAttempt(attemptId);
+    closeMseForAttempt(attemptId);
     return;
   }
 
@@ -161,10 +473,22 @@ async function ensureLiveWebRtcForSession(session) {
   if (existing && !existing.failed) {
     const cState = existing.pc?.connectionState;
     const iceState = existing.pc?.iceConnectionState;
+    const isConnected =
+      cState === "connected" || iceState === "connected" || iceState === "completed";
     const ageMs = Date.now() - (existing.startedAt || 0);
-    const timedOutConnecting = existing.connecting && !existing.stream && ageMs > 9000;
+    const timedOutConnecting = !isConnected && ageMs > 15000;
     const stuckDisconnected = cState === "disconnected" || iceState === "disconnected";
-    if (!timedOutConnecting && !stuckDisconnected && (cState === "connected" || cState === "connecting" || existing.connecting)) {
+    const isActiveState =
+      cState === "new" ||
+      cState === "connecting" ||
+      cState === "connected" ||
+      iceState === "checking" ||
+      iceState === "connected" ||
+      iceState === "completed" ||
+      existing.connecting;
+
+    if (!timedOutConnecting && !stuckDisconnected && isActiveState) {
+      ensureMseRelayForSession(session);
       return;
     }
   }
@@ -174,10 +498,12 @@ async function ensureLiveWebRtcForSession(session) {
   if (!token) return;
 
   const currentViewerId = `${adminViewerBase}_${++offerSeq}`;
+  const currentOfferId = `off_${Date.now()}_${offerSeq}`;
   const peerEntry = {
     pc: null,
     stream: null,
     viewerId: currentViewerId,
+    offerId: currentOfferId,
     startedAt: Date.now(),
     signalPoll: null,
     appliedCandidateCount: 0,
@@ -190,7 +516,7 @@ async function ensureLiveWebRtcForSession(session) {
     const iceServers = await getIceServers();
     if (peerEntries.get(attemptId) !== peerEntry) return;
 
-    const pc = new RTCPeerConnection({ iceServers });
+    const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
     peerEntry.pc = pc;
     pc.addTransceiver("video", { direction: "recvonly" });
 
@@ -201,16 +527,12 @@ async function ensureLiveWebRtcForSession(session) {
       const stream = event.streams && event.streams[0];
       if (!stream || peerEntries.get(attemptId) !== peerEntry) return;
       peerEntry.stream = stream;
-      peerEntry.connecting = false;
 
       const card = cardEntries.get(attemptId);
       if (card) {
-        updateCardFeedVisual(card, card.session, peerEntry);
+        updateCardFeedVisual(card, card.session, peerEntry, mseEntries.get(attemptId));
       }
-      if (state.focusAttemptId === attemptId) {
-        const focusSession = state.sessions.find((s) => s._id === attemptId);
-        if (focusSession) updateFocusFeedDisplay(focusSession);
-      }
+      syncFocusStreamFromCard(attemptId);
     };
 
     pc.onicecandidate = (event) => {
@@ -225,7 +547,11 @@ async function ensureLiveWebRtcForSession(session) {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ viewerId: currentViewerId, candidate: candJson }),
+          body: JSON.stringify({
+            viewerId: currentViewerId,
+            offerId: currentOfferId,
+            candidate: candJson,
+          }),
         }).catch(() => {});
       }
     };
@@ -234,16 +560,14 @@ async function ensureLiveWebRtcForSession(session) {
       if (peerEntries.get(attemptId) !== peerEntry) return;
       if (pc.connectionState === "connected") {
         peerEntry.connecting = false;
+        closeMseForAttempt(attemptId, { notifyServer: true });
         if (peerEntry.signalPoll) {
           clearInterval(peerEntry.signalPoll);
           peerEntry.signalPoll = null;
         }
         const card = cardEntries.get(attemptId);
-        if (card) updateCardFeedVisual(card, card.session, peerEntry);
-        if (state.focusAttemptId === attemptId) {
-          const focusSession = state.sessions.find((s) => s._id === attemptId);
-          if (focusSession) updateFocusFeedDisplay(focusSession);
-        }
+        if (card) updateCardFeedVisual(card, card.session, peerEntry, null);
+        syncFocusStreamFromCard(attemptId);
       } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         peerEntry.failed = true;
         peerEntry.connecting = false;
@@ -251,19 +575,20 @@ async function ensureLiveWebRtcForSession(session) {
           clearInterval(peerEntry.signalPoll);
           peerEntry.signalPoll = null;
         }
+        ensureMseRelayForSession(session);
       }
     };
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
 
-    // Gather initial ICE candidates up to 350ms so student receives offer + candidates together
+    // Gather initial ICE candidates up to 900ms for STUN/TURN delivery across NATs
     await new Promise((resolve) => {
       if (pc.iceGatheringState === "complete") {
         resolve();
         return;
       }
-      const t = setTimeout(resolve, 350);
+      const t = setTimeout(resolve, 900);
       pc.addEventListener(
         "icegatheringstatechange",
         () => {
@@ -287,6 +612,7 @@ async function ensureLiveWebRtcForSession(session) {
       },
       body: JSON.stringify({
         viewerId: currentViewerId,
+        offerId: currentOfferId,
         offer: pc.localDescription.toJSON(),
         candidates: initialCandidates,
       }),
@@ -305,6 +631,7 @@ async function ensureLiveWebRtcForSession(session) {
         if (timedOut) {
           peerEntry.failed = true;
           peerEntry.connecting = false;
+          ensureMseRelayForSession(session);
         }
         return;
       }
@@ -345,11 +672,13 @@ async function ensureLiveWebRtcForSession(session) {
   } catch {
     peerEntry.failed = true;
     peerEntry.connecting = false;
+    ensureMseRelayForSession(session);
   }
 }
 
-function updateCardFeedVisual(card, s, peerEntry) {
+function updateCardFeedVisual(card, s, peerEntry, mseEntry) {
   const { videoEl, snapImgEl, placeholderEl, feedLabelEl } = card;
+  const activeMse = mseEntry || mseEntries.get(s._id);
 
   if (s.statusBadge === "Submitted") {
     videoEl.style.display = "none";
@@ -372,11 +701,34 @@ function updateCardFeedVisual(card, s, peerEntry) {
   }
 
   if (peerEntry && peerEntry.stream) {
+    if (videoEl.hasAttribute("src")) {
+      videoEl.removeAttribute("src");
+    }
     videoEl.muted = true;
     videoEl.playsInline = true;
     videoEl.style.display = "block";
     if (videoEl.srcObject !== peerEntry.stream) {
       videoEl.srcObject = peerEntry.stream;
+    }
+    if (videoEl.paused) {
+      videoEl.play().catch(() => {});
+    }
+    snapImgEl.style.display = "none";
+    placeholderEl.style.display = "none";
+    feedLabelEl.style.display = "block";
+    feedLabelEl.textContent = "LIVE VIDEO";
+    return;
+  }
+
+  if (activeMse && activeMse.objectUrl && activeMse.ready) {
+    if (videoEl.srcObject) {
+      videoEl.srcObject = null;
+    }
+    videoEl.muted = true;
+    videoEl.playsInline = true;
+    videoEl.style.display = "block";
+    if (videoEl.getAttribute("src") !== activeMse.objectUrl) {
+      videoEl.src = activeMse.objectUrl;
     }
     if (videoEl.paused) {
       videoEl.play().catch(() => {});
@@ -395,7 +747,7 @@ function updateCardFeedVisual(card, s, peerEntry) {
     placeholderEl.style.display = "none";
     feedLabelEl.style.display = "block";
     feedLabelEl.textContent =
-      s.frameAgeSeconds !== null ? `Live (${s.frameAgeSeconds}s ago)` : "Live feed";
+      s.frameAgeSeconds !== null ? `Starting video (${s.frameAgeSeconds}s)...` : "Starting video...";
   } else {
     snapImgEl.style.display = "none";
     feedLabelEl.style.display = "none";
@@ -498,7 +850,8 @@ function updateCardContent(entry, s) {
   entry.endBtn.disabled = ended;
 
   const peerEntry = peerEntries.get(s._id);
-  updateCardFeedVisual(entry, s, peerEntry);
+  const mseEntry = mseEntries.get(s._id);
+  updateCardFeedVisual(entry, s, peerEntry, mseEntry);
 }
 
 function renderGrid() {
@@ -510,12 +863,13 @@ function renderGrid() {
 
   const activeIds = new Set(state.sessions.map((s) => s._id));
 
-  // Remove cards & close WebRTC peers no longer in current list
+  // Remove cards, WebRTC peers, & MSE relays no longer in current list
   for (const [id, entry] of cardEntries.entries()) {
     if (!activeIds.has(id)) {
       entry.cardEl.remove();
       cardEntries.delete(id);
       closePeerForAttempt(id);
+      closeMseForAttempt(id);
     }
   }
 
@@ -613,7 +967,23 @@ function updateFocusFeedDisplay(session) {
   const modeBadge = document.getElementById("focus-stream-mode");
 
   const peerEntry = peerEntries.get(session._id);
-  if (peerEntry && peerEntry.stream && session.statusBadge !== "Submitted" && session.statusBadge !== "Disconnected") {
+  const mseEntry = mseEntries.get(session._id);
+  const cardEntry = cardEntries.get(session._id);
+  const isLiveSession = session.statusBadge !== "Submitted" && session.statusBadge !== "Disconnected";
+  let relayStream = null;
+  if (!peerEntry?.stream && mseEntry?.ready && cardEntry?.videoEl && isLiveSession) {
+    if (!mseEntry.captureStream) {
+      mseEntry.captureStream =
+        typeof cardEntry.videoEl.captureStream === "function"
+          ? cardEntry.videoEl.captureStream()
+          : typeof cardEntry.videoEl.mozCaptureStream === "function"
+          ? cardEntry.videoEl.mozCaptureStream()
+          : null;
+    }
+    relayStream = mseEntry.captureStream;
+  }
+
+  if (peerEntry && peerEntry.stream && isLiveSession) {
     webrtcVideo.muted = true;
     webrtcVideo.playsInline = true;
     webrtcVideo.style.display = "block";
@@ -628,6 +998,23 @@ function updateFocusFeedDisplay(session) {
     tsBadge.style.display = "none";
     if (modeBadge) {
       modeBadge.textContent = "Live WebRTC Video";
+      modeBadge.className = "badge badge-green";
+    }
+  } else if (relayStream) {
+    webrtcVideo.muted = true;
+    webrtcVideo.playsInline = true;
+    webrtcVideo.style.display = "block";
+    if (webrtcVideo.srcObject !== relayStream) {
+      webrtcVideo.srcObject = relayStream;
+    }
+    if (webrtcVideo.paused) {
+      webrtcVideo.play().catch(() => {});
+    }
+    snapImg.style.display = "none";
+    placeholder.style.display = "none";
+    tsBadge.style.display = "none";
+    if (modeBadge) {
+      modeBadge.textContent = "Live Continuous Video (Relay)";
       modeBadge.className = "badge badge-green";
     }
   } else {
@@ -850,6 +1237,7 @@ async function confirmTerminateSession() {
     if (!res.ok) throw new Error(data.error || "Failed to terminate session.");
 
     closePeerForAttempt(attemptId);
+    closeMseForAttempt(attemptId);
     closeTerminateConfirm();
     if (state.focusAttemptId === attemptId) {
       closeFocusView();
@@ -999,6 +1387,9 @@ function bindEvents() {
   window.addEventListener("pagehide", () => {
     for (const id of Array.from(peerEntries.keys())) {
       closePeerForAttempt(id, { notifyServer: true });
+    }
+    for (const id of Array.from(mseEntries.keys())) {
+      closeMseForAttempt(id, { notifyServer: true });
     }
   });
 }

@@ -409,6 +409,14 @@ async function completeAttemptSession(
         "proctor.cameraUpdatedAt": now,
         "proctor.connectionHealth": "offline",
         "proctor.latestFrame": null,
+        "proctor.videoStream": {
+          streamId: "",
+          requestedAt: null,
+          mimeType: "",
+          initChunk: null,
+          chunks: [],
+          updatedAt: now,
+        },
         "proctor.webrtc": emptyWebRtcState(now),
         ...(terminatedByAdmin
           ? {

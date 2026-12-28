@@ -75,6 +75,9 @@ function applyAtomicUpdate(doc, update = {}) {
       }
       if (v && typeof v === "object" && Array.isArray(v.$each)) {
         arr.push(...v.$each);
+        if (typeof v.$slice === "number" && v.$slice < 0 && arr.length > Math.abs(v.$slice)) {
+          arr.splice(0, arr.length + v.$slice);
+        }
       } else {
         arr.push(v);
       }
@@ -622,5 +625,134 @@ describe("Live manual camera proctoring, WebRTC signaling, and admin moderation"
     assert.equal(sess.proctor.flags.length, 1);
     assert.equal(sess.proctor.warnings.length, 1);
     assert.equal(sess.proctor.latestFrame, "data:image/jpeg;base64,/9j/concurrent");
+  });
+
+  it("supports TURN_URLS, delivers trickled webrtcRequest via /frame, and relays continuous video chunks", async () => {
+    const prevTurnUrls = process.env.TURN_URLS;
+    const prevTurnUser = process.env.TURN_USERNAME;
+    const prevTurnCred = process.env.TURN_CREDENTIAL;
+    process.env.TURN_URLS = "turn:turn1.example.com:3478,turns:turn1.example.com:5349";
+    process.env.TURN_USERNAME = "u1";
+    process.env.TURN_CREDENTIAL = "p1";
+
+    try {
+      const startRes = await requestJson("POST", "/api/attempts/start", {
+        body: {
+          name: "Relay Student",
+          branch: "CSE",
+          year: 2,
+          email: "relay@example.com",
+          uniqueCode: "LIVE2026",
+          examName: "Proctored Live Exam",
+          cameraGranted: true,
+        },
+      });
+      const { attemptId, attemptToken } = startRes.json;
+      const adminToken = makeAdminToken();
+
+      const iceRes = await requestJson(
+        "GET",
+        `/api/proctor/ice-config?attemptId=${attemptId}&attemptToken=${attemptToken}`
+      );
+      assert.equal(iceRes.status, 200);
+      const turnServer = iceRes.json.iceServers.find((s) => s.username === "u1");
+      assert.deepEqual(turnServer.urls, [
+        "turn:turn1.example.com:3478",
+        "turns:turn1.example.com:5349",
+      ]);
+
+      // WebRTC offer + answer + trickled candidate: /frame must still return webrtcRequest so trickle ICE arrives
+      const offerRes = await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { viewerId: "adm_r1", offer: { type: "offer", sdp: "sdp-offer" } },
+      });
+      await requestJson("POST", "/api/proctor/student-signal", {
+        body: {
+          attemptId,
+          attemptToken,
+          viewerId: "adm_r1",
+          offerId: offerRes.json.offerId,
+          answer: { type: "answer", sdp: "sdp-ans" },
+        },
+      });
+      await requestJson("POST", `/api/proctor/sessions/${attemptId}/signal`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: {
+          viewerId: "adm_r1",
+          candidate: { candidate: "trickle-cand-1" },
+        },
+      });
+      const frameTrickle = await requestJson("POST", "/api/proctor/frame", {
+        body: { attemptId, attemptToken, cameraStatus: "live" },
+      });
+      assert.equal(frameTrickle.status, 200);
+      assert.ok(frameTrickle.json.webrtcRequest);
+      assert.equal(frameTrickle.json.webrtcRequest.adminCandidates.length, 1);
+
+      // Admin starts continuous video relay mode
+      const modeRes = await requestJson("POST", `/api/proctor/sessions/${attemptId}/video-mode`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { enabled: true, streamId: "stream_relay_1" },
+      });
+      assert.equal(modeRes.status, 200);
+      assert.equal(modeRes.json.streamId, "stream_relay_1");
+
+      const pollNotice = await requestJson("POST", "/api/proctor/status", {
+        body: { attemptId, attemptToken, cameraStatus: "live" },
+      });
+      assert.equal(pollNotice.json.videoStreamRequest.active, true);
+      assert.equal(pollNotice.json.videoStreamRequest.streamId, "stream_relay_1");
+
+      // Upload seq 0 (init segment) + 14 chunks -> capped at 12 chunks
+      for (let seq = 0; seq <= 14; seq++) {
+        const upChunk = await requestJson("POST", "/api/proctor/video-chunk", {
+          body: {
+            attemptId,
+            attemptToken,
+            streamId: "stream_relay_1",
+            seq,
+            mimeType: "video/webm;codecs=vp8",
+            data: `chunk_data_${seq}`,
+          },
+        });
+        assert.equal(upChunk.status, 200);
+      }
+
+      const fetchInit = await requestJson(
+        "GET",
+        `/api/proctor/sessions/${attemptId}/video?streamId=stream_relay_1&afterSeq=-1`,
+        { headers: { Authorization: `Bearer ${adminToken}` } }
+      );
+      assert.equal(fetchInit.status, 200);
+      assert.equal(fetchInit.json.active, true);
+      assert.equal(fetchInit.json.initChunk.data, "chunk_data_0");
+      assert.equal(fetchInit.json.chunks.length, 12);
+      assert.equal(fetchInit.json.chunks[0].seq, 3);
+      assert.equal(fetchInit.json.chunks[11].seq, 14);
+
+      const fetchDelta = await requestJson(
+        "GET",
+        `/api/proctor/sessions/${attemptId}/video?streamId=stream_relay_1&afterSeq=12`,
+        { headers: { Authorization: `Bearer ${adminToken}` } }
+      );
+      assert.equal(fetchDelta.json.initChunk, null);
+      assert.equal(fetchDelta.json.chunks.length, 2);
+      assert.equal(fetchDelta.json.chunks[0].seq, 13);
+
+      // Submit wipes transient video chunks for privacy
+      await requestJson("POST", "/api/attempts/submit", {
+        body: { attemptId, attemptToken, answers: [["b"], ["c"]] },
+      });
+      const sess = sessionsStore.get(String(attemptId));
+      assert.equal(sess.proctor.videoStream.streamId, "");
+      assert.deepEqual(sess.proctor.videoStream.chunks, []);
+    } finally {
+      if (prevTurnUrls === undefined) delete process.env.TURN_URLS;
+      else process.env.TURN_URLS = prevTurnUrls;
+      if (prevTurnUser === undefined) delete process.env.TURN_USERNAME;
+      else process.env.TURN_USERNAME = prevTurnUser;
+      if (prevTurnCred === undefined) delete process.env.TURN_CREDENTIAL;
+      else process.env.TURN_CREDENTIAL = prevTurnCred;
+    }
   });
 });

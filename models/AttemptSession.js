@@ -127,6 +127,24 @@ const attemptSessionSchema = new mongoose.Schema(
         studentCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] },
         updatedAt: { type: Date },
       },
+      videoStream: {
+        streamId: { type: String, default: "" },
+        requestedAt: { type: Date },
+        mimeType: { type: String, default: "" },
+        initChunk: {
+          seq: { type: Number },
+          data: { type: String },
+        },
+        chunks: [
+          {
+            seq: { type: Number, required: true },
+            data: { type: String, required: true },
+            at: { type: Date, default: Date.now },
+            _id: false,
+          },
+        ],
+        updatedAt: { type: Date },
+      },
     },
   },
   {

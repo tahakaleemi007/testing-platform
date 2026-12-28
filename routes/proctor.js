@@ -9,6 +9,9 @@ const { completeAttemptSession } = require("./attempts");
 const router = express.Router();
 
 const MAX_FRAME_BYTES = 95000; // ~70 KB compressed JPEG
+const MAX_VIDEO_CHUNK_BYTES = 350000; // ~250 KB base64 WebM chunk (~500ms)
+const MAX_VIDEO_CHUNKS_STORED = 12;
+const VIDEO_REQUEST_TTL_MS = 15000;
 const RECENT_SUBMITTED_WINDOW_MS = 15 * 60 * 1000;
 
 function getIceServers() {
@@ -19,12 +22,19 @@ function getIceServers() {
     { urls: "stun:stun3.l.google.com:19302" },
     { urls: "stun:stun4.l.google.com:19302" },
   ];
-  // Optional TURN credentials for candidates behind strict school/corporate NATs
-  if (process.env.TURN_URL && String(process.env.TURN_URL).trim()) {
-    const turnConfig = { urls: String(process.env.TURN_URL).trim() };
-    if (process.env.TURN_USERNAME) turnConfig.username = process.env.TURN_USERNAME;
-    if (process.env.TURN_CREDENTIAL) turnConfig.credential = process.env.TURN_CREDENTIAL;
-    servers.push(turnConfig);
+  // Support TURN_URL (single or comma-separated) and TURN_URLS for strict NAT/firewall traversal
+  const rawTurn = process.env.TURN_URLS || process.env.TURN_URL || "";
+  if (String(rawTurn).trim()) {
+    const urls = String(rawTurn)
+      .split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      const turnConfig = { urls: urls.length === 1 ? urls[0] : urls };
+      if (process.env.TURN_USERNAME) turnConfig.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnConfig.credential = process.env.TURN_CREDENTIAL;
+      servers.push(turnConfig);
+    }
   }
   return servers;
 }
@@ -176,6 +186,17 @@ function buildWebRtcRequest(proctor) {
   };
 }
 
+function buildVideoStreamRequest(proctor, nowMs = Date.now()) {
+  const vs = proctor?.videoStream;
+  if (!vs || !vs.streamId || !vs.requestedAt) return null;
+  const ageMs = nowMs - new Date(vs.requestedAt).getTime();
+  if (ageMs > VIDEO_REQUEST_TTL_MS) return null;
+  return {
+    active: true,
+    streamId: vs.streamId,
+  };
+}
+
 // Upload compressed periodic JPEG snapshot (overwrites latest frame in-place)
 router.post("/frame", async (req, res) => {
   try {
@@ -234,14 +255,12 @@ router.post("/frame", async (req, res) => {
       });
     }
 
-    const rawReq = buildWebRtcRequest(updated.proctor);
-    const webrtcRequest = rawReq && !rawReq.hasAnswer ? rawReq : null;
-
     return res.json({
       ok: true,
       terminated: false,
       pendingWarnings: getPendingWarnings(updated.proctor),
-      webrtcRequest,
+      webrtcRequest: buildWebRtcRequest(updated.proctor),
+      videoStreamRequest: buildVideoStreamRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -319,6 +338,7 @@ router.post("/status", async (req, res) => {
       terminated: false,
       pendingWarnings: getPendingWarnings(updated.proctor),
       webrtcRequest: buildWebRtcRequest(updated.proctor),
+      videoStreamRequest: buildVideoStreamRequest(updated.proctor),
     });
   } catch (err) {
     if (err.name === "CastError") {
@@ -417,6 +437,99 @@ router.post("/student-signal", async (req, res) => {
       return res.status(404).json({ error: "Active attempt session not found." });
     }
     return res.status(500).json({ error: "Failed to save student WebRTC signal." });
+  }
+});
+
+// Upload continuous MediaRecorder WebM video chunk (only while admin actively requests relay stream)
+router.post("/video-chunk", async (req, res) => {
+  try {
+    const { attemptId, attemptToken, streamId, seq, mimeType, data } = req.body || {};
+    const session = await verifyStudentSession(attemptId, attemptToken);
+    if (!session) {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+
+    if (!session.proctor) session.proctor = {};
+    if (session.proctor.terminated || session.status !== "in_progress") {
+      return res.json({
+        ok: false,
+        terminated: Boolean(session.proctor.terminated),
+        terminationReason: session.proctor.terminationReason || "Session ended.",
+      });
+    }
+
+    if (!streamId || typeof streamId !== "string") {
+      return res.status(400).json({ error: "streamId is required." });
+    }
+    if (!Number.isInteger(seq) || seq < 0) {
+      return res.status(400).json({ error: "Valid chunk seq is required." });
+    }
+    if (typeof data !== "string" || !data.length || data.length > MAX_VIDEO_CHUNK_BYTES) {
+      return res.status(400).json({ error: "Invalid or oversized video chunk." });
+    }
+
+    const activeVs = session.proctor.videoStream || {};
+    if (activeVs.streamId && activeVs.streamId !== streamId) {
+      return res.status(409).json({
+        ok: false,
+        error: "Stream superseded.",
+        videoStreamRequest: buildVideoStreamRequest(session.proctor),
+      });
+    }
+
+    const now = new Date();
+    const cleanMime =
+      typeof mimeType === "string" && mimeType.trim()
+        ? mimeType.trim().slice(0, 80)
+        : "video/webm;codecs=vp8";
+
+    const updateOps = {
+      $set: {
+        lastSavedAt: now,
+        "proctor.cameraStatus": "live",
+        "proctor.cameraUpdatedAt": now,
+        "proctor.connectionHealth": "good",
+        "proctor.videoStream.streamId": streamId,
+        "proctor.videoStream.mimeType": cleanMime,
+        "proctor.videoStream.updatedAt": now,
+      },
+    };
+
+    if (seq === 0) {
+      updateOps.$set["proctor.videoStream.initChunk"] = { seq: 0, data };
+      updateOps.$set["proctor.videoStream.chunks"] = [];
+    } else {
+      updateOps.$push = {
+        "proctor.videoStream.chunks": {
+          $each: [{ seq, data, at: now }],
+          $slice: -MAX_VIDEO_CHUNKS_STORED,
+        },
+      };
+    }
+
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: session._id, attemptToken, status: "in_progress", "proctor.terminated": { $ne: true } },
+      updateOps,
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.json({ ok: false, terminated: true });
+    }
+
+    return res.json({
+      ok: true,
+      terminated: false,
+      pendingWarnings: getPendingWarnings(updated.proctor),
+      webrtcRequest: buildWebRtcRequest(updated.proctor),
+      videoStreamRequest: buildVideoStreamRequest(updated.proctor),
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Attempt session not found." });
+    }
+    console.error("Proctor video-chunk error:", err.message);
+    return res.status(500).json({ error: "Failed to store video chunk." });
   }
 });
 
@@ -608,6 +721,14 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
             "proctor.terminated": true,
             "proctor.terminationReason": reason,
             "proctor.latestFrame": null,
+            "proctor.videoStream": {
+              streamId: "",
+              requestedAt: null,
+              mimeType: "",
+              initChunk: null,
+              chunks: [],
+              updatedAt: new Date(),
+            },
           },
         },
         { new: true }
@@ -626,6 +747,14 @@ router.post("/sessions/:attemptId/terminate", async (req, res) => {
             "proctor.terminated": true,
             "proctor.terminationReason": reason,
             "proctor.latestFrame": null,
+            "proctor.videoStream": {
+              streamId: "",
+              requestedAt: null,
+              mimeType: "",
+              initChunk: null,
+              chunks: [],
+              updatedAt: new Date(),
+            },
             "proctor.cameraStatus": "stopped",
           },
         },
@@ -775,6 +904,122 @@ router.get("/sessions/:attemptId/signal", async (req, res) => {
       return res.status(404).json({ error: "Session not found." });
     }
     return res.status(500).json({ error: "Failed to read WebRTC signaling." });
+  }
+});
+
+// Admin request to start/stop HTTP continuous MediaRecorder video relay when WebRTC P2P is blocked
+router.post("/sessions/:attemptId/video-mode", async (req, res) => {
+  try {
+    const { enabled = true, streamId } = req.body || {};
+    const now = new Date();
+    if (!enabled) {
+      await AttemptSession.findOneAndUpdate(
+        { _id: req.params.attemptId },
+        {
+          $set: {
+            "proctor.videoStream": {
+              streamId: "",
+              requestedAt: null,
+              mimeType: "",
+              initChunk: null,
+              chunks: [],
+              updatedAt: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      return res.json({ ok: true, enabled: false });
+    }
+
+    const nextStreamId =
+      typeof streamId === "string" && streamId.trim()
+        ? streamId.trim().slice(0, 64)
+        : `vs_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+
+    const updated = await AttemptSession.findOneAndUpdate(
+      { _id: req.params.attemptId, status: "in_progress" },
+      {
+        $set: {
+          "proctor.videoStream": {
+            streamId: nextStreamId,
+            requestedAt: now,
+            mimeType: "",
+            initChunk: null,
+            chunks: [],
+            updatedAt: now,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+
+    return res.json({ ok: true, enabled: true, streamId: nextStreamId });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Active attempt session not found." });
+    }
+    return res.status(500).json({ error: "Failed to update video relay mode." });
+  }
+});
+
+// Admin poll for continuous MediaRecorder chunks (refreshes requestedAt TTL while watching)
+router.get("/sessions/:attemptId/video", async (req, res) => {
+  try {
+    const afterSeq = req.query.afterSeq !== undefined ? Number(req.query.afterSeq) : -1;
+    const reqStreamId = typeof req.query.streamId === "string" ? req.query.streamId.trim() : "";
+    const now = new Date();
+
+    const existing = await AttemptSession.findById(req.params.attemptId);
+    if (!existing) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+
+    const existingVs = existing.proctor?.videoStream;
+    const isSessionActive = existing.status === "in_progress" && !existing.proctor?.terminated;
+    let session = existing;
+    if (isSessionActive && existingVs && existingVs.streamId) {
+      session =
+        (await AttemptSession.findOneAndUpdate(
+          { _id: req.params.attemptId },
+          { $set: { "proctor.videoStream.requestedAt": now } },
+          { new: true }
+        )) || existing;
+    }
+
+    const vs = session.proctor?.videoStream || {};
+    const activeStreamId = vs.streamId || "";
+    if (!activeStreamId || (reqStreamId && activeStreamId !== reqStreamId)) {
+      return res.json({
+        active: false,
+        streamId: activeStreamId,
+        mimeType: vs.mimeType || "",
+        initChunk: null,
+        chunks: [],
+      });
+    }
+
+    const allChunks = Array.isArray(vs.chunks) ? vs.chunks : [];
+    const newChunks = allChunks
+      .filter((c) => c && typeof c.seq === "number" && c.seq > afterSeq)
+      .map((c) => ({ seq: c.seq, data: c.data }));
+
+    return res.json({
+      active: session.status === "in_progress" && !session.proctor?.terminated,
+      streamId: activeStreamId,
+      mimeType: vs.mimeType || "video/webm;codecs=vp8",
+      initChunk: afterSeq < 0 && vs.initChunk?.data ? { seq: 0, data: vs.initChunk.data } : null,
+      chunks: newChunks,
+      firstStoredSeq: allChunks.length > 0 ? allChunks[0].seq : null,
+    });
+  } catch (err) {
+    if (err.name === "CastError") {
+      return res.status(404).json({ error: "Session not found." });
+    }
+    return res.status(500).json({ error: "Failed to read continuous video chunks." });
   }
 });
 

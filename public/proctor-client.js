@@ -25,11 +25,19 @@
   let appliedAdminCandidateCount = 0;
   let isNegotiatingViewerId = null;
   let lastFrameUploadAt = 0;
+  let disconnectGraceTimer = null;
   const shownWarningIds = new Set();
+
+  // Continuous HTTP MediaRecorder video relay fallback (used only when WebRTC P2P cannot connect)
+  let mediaRecorder = null;
+  let activeVideoStreamId = null;
+  let videoChunkSeq = 0;
+  let videoUploadQueue = Promise.resolve();
 
   const HEARTBEAT_FAST_MS = 1000;
   const HEARTBEAT_STEADY_MS = 2500;
-  const FRAME_FALLBACK_INTERVAL_MS = 2500;
+  const FRAME_FALLBACK_INTERVAL_MS = 3000;
+  const VIDEO_CHUNK_TIMESLICE_MS = 500;
 
   function describeCameraError(err) {
     if (!global.isSecureContext) {
@@ -119,7 +127,139 @@
     ];
   }
 
+  function isWebRtcConnected() {
+    return Boolean(
+      peerConnection &&
+        (peerConnection.connectionState === "connected" ||
+          peerConnection.iceConnectionState === "connected" ||
+          peerConnection.iceConnectionState === "completed")
+    );
+  }
+
+  function pickRecorderMimeType() {
+    if (typeof MediaRecorder === "undefined") return "";
+    const candidates = [
+      "video/webm;codecs=vp8",
+      "video/webm;codecs=vp9",
+      "video/webm",
+    ];
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return "";
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || "");
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error || new Error("Blob read failed"));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function stopVideoRelay() {
+    if (mediaRecorder) {
+      try {
+        if (mediaRecorder.state !== "inactive") {
+          mediaRecorder.ondataavailable = null;
+          mediaRecorder.stop();
+        }
+      } catch {}
+      mediaRecorder = null;
+    }
+    activeVideoStreamId = null;
+    videoChunkSeq = 0;
+  }
+
+  function startVideoRelay(streamId) {
+    if (
+      !streamId ||
+      typeof MediaRecorder === "undefined" ||
+      !hasLiveTrack() ||
+      isStopped ||
+      isPaused ||
+      isWebRtcConnected()
+    ) {
+      return;
+    }
+    if (activeVideoStreamId === streamId && mediaRecorder && mediaRecorder.state === "recording") {
+      return;
+    }
+
+    stopVideoRelay();
+    activeVideoStreamId = streamId;
+    videoChunkSeq = 0;
+
+    const mimeType = pickRecorderMimeType();
+    let rec;
+    try {
+      rec = new MediaRecorder(activeStream, {
+        ...(mimeType ? { mimeType } : {}),
+        videoBitsPerSecond: 110000,
+      });
+    } catch {
+      activeVideoStreamId = null;
+      return;
+    }
+    mediaRecorder = rec;
+    const chosenMime = rec.mimeType || mimeType || "video/webm;codecs=vp8";
+
+    rec.ondataavailable = (event) => {
+      if (!event.data || event.data.size === 0) return;
+      if (isStopped || isPaused || activeVideoStreamId !== streamId || isWebRtcConnected()) {
+        return;
+      }
+      const seq = videoChunkSeq++;
+      const blob = event.data;
+
+      videoUploadQueue = videoUploadQueue
+        .then(async () => {
+          if (isStopped || isPaused || activeVideoStreamId !== streamId || isWebRtcConnected()) {
+            return;
+          }
+          const base64Data = await blobToBase64(blob);
+          const res = await fetch("/api/proctor/video-chunk", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              attemptId: currentAttemptId,
+              attemptToken: currentAttemptToken,
+              streamId,
+              seq,
+              mimeType: chosenMime,
+              data: base64Data,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.status === 409) {
+            stopVideoRelay();
+            if (data.videoStreamRequest?.active && data.videoStreamRequest.streamId) {
+              startVideoRelay(data.videoStreamRequest.streamId);
+            }
+            return;
+          }
+          handleServerSignals(data);
+        })
+        .catch(() => {});
+    };
+
+    try {
+      rec.start(VIDEO_CHUNK_TIMESLICE_MS);
+    } catch {
+      stopVideoRelay();
+    }
+  }
+
   function closePeerConnection() {
+    if (disconnectGraceTimer) {
+      clearTimeout(disconnectGraceTimer);
+      disconnectGraceTimer = null;
+    }
     if (peerConnection) {
       try {
         peerConnection.close();
@@ -186,7 +326,7 @@
       const iceServers = await ensureIceServers();
       if (isStopped || activeOfferSignature !== offerSig || !hasLiveTrack()) return;
 
-      const pc = new RTCPeerConnection({ iceServers });
+      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
       peerConnection = pc;
 
       const gatheredBatch = [];
@@ -228,7 +368,23 @@
 
       pc.onconnectionstatechange = () => {
         if (peerConnection !== pc) return;
-        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        if (pc.connectionState === "connected") {
+          if (disconnectGraceTimer) {
+            clearTimeout(disconnectGraceTimer);
+            disconnectGraceTimer = null;
+          }
+          // Stop HTTP relay chunks once direct WebRTC video is live
+          stopVideoRelay();
+        } else if (pc.connectionState === "disconnected") {
+          if (!disconnectGraceTimer) {
+            disconnectGraceTimer = setTimeout(() => {
+              disconnectGraceTimer = null;
+              if (peerConnection === pc && pc.connectionState === "disconnected") {
+                closePeerConnection();
+              }
+            }, 4000);
+          }
+        } else if (pc.connectionState === "failed" || pc.connectionState === "closed") {
           closePeerConnection();
         }
       };
@@ -239,13 +395,13 @@
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      // Briefly gather initial ICE candidates (up to 350ms) to send in a single fast round-trip
+      // Gather initial ICE candidates up to 900ms for cross-network STUN/TURN delivery
       await new Promise((resolve) => {
         if (pc.iceGatheringState === "complete") {
           resolve();
           return;
         }
-        const timer = setTimeout(resolve, 350);
+        const timer = setTimeout(resolve, 900);
         pc.addEventListener(
           "icegatheringstatechange",
           () => {
@@ -309,20 +465,26 @@
     if (data.webrtcRequest) {
       handleWebRtcRequest(data.webrtcRequest);
     }
+    if (data.videoStreamRequest?.active && data.videoStreamRequest.streamId) {
+      if (!isWebRtcConnected()) {
+        startVideoRelay(data.videoStreamRequest.streamId);
+      } else if (activeVideoStreamId) {
+        stopVideoRelay();
+      }
+    } else if (activeVideoStreamId) {
+      stopVideoRelay();
+    }
   }
 
   async function sendStatusHeartbeat(cameraStatus, connectionHealth) {
     if (!currentAttemptId || !currentAttemptToken || isStopped || isPaused) return;
-    const isWebRtcConnected =
-      peerConnection &&
-      (peerConnection.connectionState === "connected" ||
-        peerConnection.iceConnectionState === "connected" ||
-        peerConnection.iceConnectionState === "completed");
+    const webrtcUp = isWebRtcConnected();
 
     const nowMs = Date.now();
     const shouldUploadFallbackFrame =
       cameraStatus === "live" &&
-      !isWebRtcConnected &&
+      !webrtcUp &&
+      !activeVideoStreamId &&
       nowMs - lastFrameUploadAt >= FRAME_FALLBACK_INTERVAL_MS;
 
     const frameDataUrl = shouldUploadFallbackFrame ? captureFallbackFrame() : null;
@@ -390,6 +552,7 @@
     if (isStopped || isDisconnected) return;
     isDisconnected = true;
     lastFrameUploadAt = 0;
+    stopVideoRelay();
     closePeerConnection();
     if (onStatusUICallback) {
       onStatusUICallback("disconnected", "Camera Disconnected — attempting reconnection...");
@@ -525,6 +688,7 @@
   function stop() {
     isStopped = true;
     stopMonitoringTimers();
+    stopVideoRelay();
     closePeerConnection();
     if (activeStream) {
       activeStream.getTracks().forEach((t) => {
@@ -543,6 +707,9 @@
 
   function setPaused(paused) {
     isPaused = Boolean(paused);
+    if (isPaused) {
+      stopVideoRelay();
+    }
   }
 
   global.ProctorClient = {
